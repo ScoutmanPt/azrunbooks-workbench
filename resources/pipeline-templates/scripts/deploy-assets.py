@@ -8,7 +8,6 @@ import tempfile
 
 def main() -> int:
     account_name, resource_group, subscription_id, pipeline_root, settings_path = sys.argv[1:6]
-    certificates_manifest = os.path.join(pipeline_root, f"certificates.{account_name}.json")
 
     settings_entries = []
     if os.path.exists(settings_path):
@@ -42,9 +41,20 @@ def main() -> int:
         )
 
     certificates = []
-    if os.path.exists(certificates_manifest):
-        with open(certificates_manifest, "r", encoding="utf-8") as handle:
-            certificates = json.load(handle).get("certificates", [])
+    for name, value in assets.get("Certificates", {}).items():
+        base64_value = str(value.get("Base64", ""))
+        if not base64_value:
+            continue
+        cert = {
+            "name": name,
+            "base64Value": base64_value,
+            "isExportable": str(value.get("IsExportable", "false")).lower() == "true",
+            "description": str(value.get("__description", "")),
+        }
+        password = str(value.get("Password", ""))
+        if password:
+            cert["password"] = password
+        certificates.append(cert)
 
     payload = {
         "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",

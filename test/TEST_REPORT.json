@@ -1,0 +1,42 @@
+{
+  "extension": "azure-rbs-workbench",
+  "generatedAt": "2026-07-17T10:57:00Z",
+  "iterations": 4,
+  "unitTests": {
+    "total": 8,
+    "passed": 8,
+    "failed": 0,
+    "skipped": 0,
+    "files": ["test/assetsPanel.test.ts"]
+  },
+  "integrationTests": {
+    "total": 8,
+    "passed": 8,
+    "failed": 0,
+    "skipped": 0
+  },
+  "e2eTests": {
+    "ran": false,
+    "total": 0,
+    "passed": 0,
+    "failed": 0,
+    "skippedReason": "Live Azure E2E tests are outside this focused screen validation and the current cached Azure token is expired."
+  },
+  "build": {
+    "compile": "passed",
+    "bundle": "passed",
+    "package": "passed",
+    "vsix": "azure-rbs-workbench-1.5.19.vsix"
+  },
+  "fullSuite": {
+    "ran": true,
+    "passed": false,
+    "knownFailures": [
+      "AccountsTreeProvider expects a Runtime Environments section that is not currently returned in that test setup.",
+      "CiCdGenerator tests call private/removed helper names such as buildGitHubActionsYaml, buildAzureDevOpsYaml, buildGitLabYaml, and ensurePipelineTemplates.",
+      "Azure E2E tests fail because the cached grant is expired: AADSTS50173.",
+      "WorkspaceManager runbookTypeForFilePath expectation still expects PowerShell while implementation returns PowerShell72.",
+      "workspaceProtection folder-create cleanup assertion is still failing."
+    ]
+  }
+}

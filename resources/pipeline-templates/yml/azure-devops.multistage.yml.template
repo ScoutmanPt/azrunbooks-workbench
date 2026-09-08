@@ -1,0 +1,134 @@
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+{{PATH_FILTERS}}
+
+pool:
+  vmImage: ubuntu-latest
+
+# ── OIDC service connection setup (one-time) ──────────────────────────────────
+# 1. In Azure Portal → App Registration → Certificates & secrets
+#    → Federated credentials → Add credential:
+#      Scenario     : Azure DevOps
+#      Organization : <your-org>
+#      Project      : <your-project>
+#      Entity type  : Branch
+#      Branch       : main
+#
+# 2. In Azure DevOps → Project settings → Service connections
+#    → New service connection → Azure Resource Manager → Workload Identity
+#      Federation (automatic). Name it and replace YOUR_SERVICE_CONNECTION
+#      below with that name. The same connection deploys to all three stages —
+#      grant it access (e.g. Contributor) on the dev, test, AND prod resource groups.
+#
+# 3. (Optional) To deploy Automation Assets (variables/credentials/connections/certificates),
+#    upload your local.settings.json as a Secure File named exactly: automation-local-settings.json
+#      Pipelines → Library → Secure files → + Secure file
+#    Grant this pipeline permission to use it when prompted on first run. If no secure file is
+#    uploaded, DownloadSecureFile below fails softly (continueOnError) and the assets step falls
+#    back to ./local.settings.json (skipping gracefully if that doesn't exist either).
+#
+# 4. Stages deploy one after another (Test dependsOn Dev, Prod dependsOn Test) — a failure
+#    in an earlier stage stops the rest. Each stage targets an `environment:` (dev/test/prod);
+#    add approval checks under Pipelines → Environments to gate test and/or prod manually.
+
+stages:
+  - stage: Dev
+    displayName: 'Deploy Dev'
+    jobs:
+      - deployment: Deploy
+        displayName: Deploy {{DEPLOY_SCOPE_LABEL}} (dev)
+        environment: 'dev'
+        pool:
+          vmImage: ubuntu-latest
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: DownloadSecureFile@1
+                  name: localSettings
+                  displayName: 'Download local.settings.json (optional)'
+                  continueOnError: true
+                  inputs:
+                    secureFile: 'automation-local-settings.json'
+
+                - task: AzureCLI@2
+                  displayName: Deploy {{DEPLOY_SCOPE_LABEL}} (dev)
+                  inputs:
+                    azureSubscription: 'YOUR_SERVICE_CONNECTION'
+                    scriptType: pscore
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      $accountName    = "{{DEV_ACCOUNT_NAME}}"
+                      $resourceGroup  = "{{DEV_RESOURCE_GROUP}}"
+                      $subscriptionId = "{{SUBSCRIPTION_ID}}"
+{{DEPLOY_SCRIPT}}
+
+  - stage: Test
+    displayName: 'Deploy Test'
+    dependsOn: Dev
+    condition: succeeded()
+    jobs:
+      - deployment: Deploy
+        displayName: Deploy {{DEPLOY_SCOPE_LABEL}} (test)
+        environment: 'test'
+        pool:
+          vmImage: ubuntu-latest
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: DownloadSecureFile@1
+                  name: localSettings
+                  displayName: 'Download local.settings.json (optional)'
+                  continueOnError: true
+                  inputs:
+                    secureFile: 'automation-local-settings.json'
+
+                - task: AzureCLI@2
+                  displayName: Deploy {{DEPLOY_SCOPE_LABEL}} (test)
+                  inputs:
+                    azureSubscription: 'YOUR_SERVICE_CONNECTION'
+                    scriptType: pscore
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      $accountName    = "{{TEST_ACCOUNT_NAME}}"
+                      $resourceGroup  = "{{TEST_RESOURCE_GROUP}}"
+                      $subscriptionId = "{{SUBSCRIPTION_ID}}"
+{{DEPLOY_SCRIPT}}
+
+  - stage: Prod
+    displayName: 'Deploy Prod'
+    dependsOn: Test
+    condition: succeeded()
+    jobs:
+      - deployment: Deploy
+        displayName: Deploy {{DEPLOY_SCOPE_LABEL}} (prod)
+        environment: 'prod'
+        pool:
+          vmImage: ubuntu-latest
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: DownloadSecureFile@1
+                  name: localSettings
+                  displayName: 'Download local.settings.json (optional)'
+                  continueOnError: true
+                  inputs:
+                    secureFile: 'automation-local-settings.json'
+
+                - task: AzureCLI@2
+                  displayName: Deploy {{DEPLOY_SCOPE_LABEL}} (prod)
+                  inputs:
+                    azureSubscription: 'YOUR_SERVICE_CONNECTION'
+                    scriptType: pscore
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      $accountName    = "{{PROD_ACCOUNT_NAME}}"
+                      $resourceGroup  = "{{PROD_RESOURCE_GROUP}}"
+                      $subscriptionId = "{{SUBSCRIPTION_ID}}"
+{{DEPLOY_SCRIPT}}

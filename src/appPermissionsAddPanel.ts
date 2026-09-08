@@ -3,19 +3,19 @@
  * matching the Azure portal slide-over (image 2).
  */
 import type { AddPanelState, PermissionEntry } from './appPermissionsShared';
-import { esc, KNOWN_API_LABELS } from './appPermissionsShared';
+import { esc, KNOWN_API_LABELS, isPrivilegedRole } from './appPermissionsShared';
 
 // ── Main render ───────────────────────────────────────────────────────────────
 
 export function renderAddPanel(state: AddPanelState): string {
-  const tabs = (['graph', 'sharepoint'] as const).map(k => {
+  const apiTabs = (['graph', 'sharepoint'] as const).map(k => {
     const active = state.tab === k;
     return `<button class="add-tab${active ? ' active' : ''}" data-tab="${k}">${esc(KNOWN_API_LABELS[k])}</button>`;
   }).join('');
+  const rbacTab = `<button class="add-tab${state.tab === 'rbac' ? ' active' : ''}" data-tab="rbac">Azure Roles (RBAC)</button>`;
 
-  const perms = getDisplayPerms(state);
-  const listHtml = renderPermList(state, perms);
   const selectionCount = getPendingSelectionCount(state);
+  const body = state.tab === 'rbac' ? renderRbacBody(state) : renderApiBody(state);
 
   return `
     <div class="slideover-overlay" id="slideover-overlay"></div>
@@ -24,7 +24,24 @@ export function renderAddPanel(state: AddPanelState): string {
         <span class="slideover-title">Add a permission</span>
         <button class="btn btn-ghost" id="btn-close-add">&#10005;</button>
       </div>
-      <div class="add-tabs">${tabs}</div>
+      <div class="add-tabs">${apiTabs}${rbacTab}</div>
+      ${body}
+      ${state.saveError ? `<div class="form-error" style="margin:8px 16px">${esc(state.saveError)}</div>` : ''}
+      <div class="slideover-footer">
+        <button class="btn btn-primary" id="btn-add-permissions"${state.saving || selectionCount === 0 ? ' disabled' : ''}>
+          ${state.saving ? 'Adding…' : 'Add permissions'}
+        </button>
+        <button class="btn btn-ghost" id="btn-cancel-add">Cancel</button>
+      </div>
+    </div>`;
+}
+
+function renderApiBody(state: AddPanelState): string {
+  const perms = getDisplayPerms(state);
+  const listHtml = renderPermList(state, perms);
+  const selectionCount = getPendingSelectionCount(state);
+
+  return `
       <div class="add-kind-row">
         <label class="add-kind-label${state.kind === 'delegated' ? ' selected' : ''}${state.allowDelegated ? '' : ' disabled'}" data-kind="delegated">
           <input type="radio" name="perm-kind" value="delegated"${state.kind === 'delegated' ? ' checked' : ''}${state.allowDelegated ? '' : ' disabled'}>
@@ -41,24 +58,73 @@ export function renderAddPanel(state: AddPanelState): string {
       </div>
       <div class="add-toolbar">
         <input class="search-input" id="add-perm-search" placeholder="Search permissions…" value="${esc(state.search)}" autocomplete="off">
-        <div class="add-selection-summary">${selectionCount} selected</div>
+        <div class="add-selection-summary">${getPendingSelectionCount(state)} selected</div>
       </div>
       ${state.loading ? '<div class="loading-state" style="flex:1">Loading permissions…</div>' :
         state.error  ? `<div class="error-state" style="flex:1">Error: ${esc(state.error)}</div>` :
-        listHtml}
-      ${state.saveError ? `<div class="form-error" style="margin:8px 16px">${esc(state.saveError)}</div>` : ''}
-      <div class="slideover-footer">
-        <button class="btn btn-primary" id="btn-add-permissions"${state.saving || selectionCount === 0 ? ' disabled' : ''}>
-          ${state.saving ? 'Adding…' : 'Add permissions'}
-        </button>
-        <button class="btn btn-ghost" id="btn-cancel-add">Cancel</button>
+        listHtml}`;
+}
+
+// ── Azure RBAC tab ────────────────────────────────────────────────────────────
+
+function renderRbacBody(state: AddPanelState): string {
+  const rbac = state.rbac;
+  if (!rbac || rbac.loading) {
+    return '<div class="loading-state" style="flex:1">Loading Azure roles…</div>';
+  }
+  if (rbac.error) {
+    return `<div class="error-state" style="flex:1">Error: ${esc(rbac.error)}</div>`;
+  }
+
+  const scopeOptions = [
+    `<option value=""${rbac.scope === '' ? ' selected' : ''}>Entire subscription</option>`,
+    ...rbac.resourceGroups.map(rg =>
+      `<option value="${esc(rg)}"${rbac.scope === rg ? ' selected' : ''}>Resource group: ${esc(rg)}</option>`),
+  ].join('');
+
+  const categoryTabs = `
+    <div class="rbac-category-tabs">
+      <button class="add-tab${rbac.category === 'job' ? ' active' : ''}" data-rbac-category="job">Job function roles</button>
+      <button class="add-tab${rbac.category === 'privileged' ? ' active' : ''}" data-rbac-category="privileged">Privileged administrator roles</button>
+    </div>
+    ${rbac.category === 'privileged'
+      ? '<div class="rbac-privileged-note">&#9888; Grants privileged administrator access, such as the ability to assign roles to other users. Consider whether a job function role with less access can be used instead.</div>'
+      : ''}`;
+
+  const q = state.search.toLowerCase();
+  const roles = rbac.roles
+    .filter(r => (rbac.category === 'privileged') === isPrivilegedRole(r.id))
+    .filter(r => !q || r.roleName.toLowerCase().includes(q) || r.description.toLowerCase().includes(q));
+
+  const rows = roles.length === 0
+    ? '<div class="empty-state" style="flex:1">No roles found.</div>'
+    : `<div class="add-perm-list">${roles.map(r => `
+        <label class="add-perm-row">
+          <input type="checkbox" class="rbac-role-check" data-role-id="${esc(r.id)}"${rbac.pendingRoleIds.includes(r.id) ? ' checked' : ''}>
+          <span class="add-perm-info">
+            <span class="add-perm-name">${esc(r.roleName)}</span>
+            <span class="add-perm-desc">${esc(r.description)}</span>
+          </span>
+        </label>`).join('')}</div>`;
+
+  return `
+      <div class="rbac-scope-row">
+        <span class="add-kind-title">Assign at scope</span>
+        <select class="search-input" id="rbac-scope-select">${scopeOptions}</select>
+        <span class="add-kind-desc">The selected roles are granted to this app's service principal at this scope. Requires role-assignment rights (e.g. Owner) there.</span>
       </div>
-    </div>`;
+      ${categoryTabs}
+      <div class="add-toolbar">
+        <input class="search-input" id="add-perm-search" placeholder="Search roles…" value="${esc(state.search)}" autocomplete="off">
+        <div class="add-selection-summary">${getPendingSelectionCount(state)} selected</div>
+      </div>
+      ${rows}`;
 }
 
 // ── Permission list ───────────────────────────────────────────────────────────
 
 function getDisplayPerms(state: AddPanelState): PermissionEntry[] {
+  if (state.tab === 'rbac') { return []; }
   const cached = state.cache[state.tab];
   if (!cached) { return []; }
   const list = state.kind === 'delegated' ? cached.delegated : cached.application;
@@ -83,13 +149,15 @@ function isPendingSelection(state: AddPanelState, permId: string): boolean {
 }
 
 function getCurrentSelection(state: AddPanelState): string[] {
+  if (state.tab === 'rbac') { return state.rbac?.pendingRoleIds ?? []; }
   return state.pendingSelections[state.tab]?.[state.kind] ?? [];
 }
 
 function getPendingSelectionCount(state: AddPanelState): number {
-  return Object.values(state.pendingSelections)
+  const apiCount = Object.values(state.pendingSelections)
     .flatMap(kinds => Object.values(kinds ?? {}))
     .reduce((count, ids) => count + ids.length, 0);
+  return apiCount + (state.rbac?.pendingRoleIds.length ?? 0);
 }
 
 function renderPermList(state: AddPanelState, perms: PermissionEntry[]): string {
@@ -205,6 +273,26 @@ export const ADD_PANEL_SCRIPT = `
     });
   });
 
+  // Azure RBAC tab
+  document.getElementById('rbac-scope-select')?.addEventListener('change', e => {
+    vscode.postMessage({ type: 'rbacSelectScope', scope: e.target.value });
+  });
+  document.querySelector('.rbac-category-tabs')?.addEventListener('click', e => {
+    const btn = e.target.closest('[data-rbac-category]');
+    if (btn) {
+      vscode.postMessage({ type: 'rbacSelectCategory', category: btn.getAttribute('data-rbac-category') });
+    }
+  });
+  document.querySelectorAll('.rbac-role-check').forEach(box => {
+    box.addEventListener('change', e => {
+      vscode.postMessage({
+        type: 'rbacToggleRole',
+        roleId: e.target.getAttribute('data-role-id'),
+        checked: e.target.checked,
+      });
+    });
+  });
+
   // Add permissions
   document.getElementById('btn-add-permissions')?.addEventListener('click', () => {
     vscode.postMessage({ type: 'addPermissions' });
@@ -239,4 +327,8 @@ export const ADD_PANEL_CSS = `
   .add-perm-info { display:flex; flex-direction:column; gap:2px; min-width:0; }
   .add-perm-name { font-size:13px; font-weight:500; display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
   .add-perm-desc { font-size:11px; color:var(--muted); line-height:1.4; }
-  .perm-admin-badge { font-size:10px; background:color-mix(in srgb, var(--accent) 15%, transparent); color:var(--accent); border-radius:3px; padding:1px 5px; font-weight:600; }`;
+  .perm-admin-badge { font-size:10px; background:color-mix(in srgb, var(--accent) 15%, transparent); color:var(--accent); border-radius:3px; padding:1px 5px; font-weight:600; }
+  .rbac-scope-row { display:flex; flex-direction:column; gap:6px; padding:12px 16px 4px; flex-shrink:0; }
+  .rbac-scope-row select { width:100%; }
+  .rbac-category-tabs { display:flex; border-bottom:1px solid var(--border); margin:8px 16px 0; flex-shrink:0; }
+  .rbac-privileged-note { font-size:11px; color:var(--vscode-editorWarning-foreground, #cca700); padding:8px 16px 0; line-height:1.4; flex-shrink:0; }`;

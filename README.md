@@ -28,7 +28,8 @@ I have been working with Azure Automation since the service was first introduced
 - Stream local execution output into the `Runbook Sessions` panel.
 - Save PowerShell modules into a workspace-local sandbox using `Save-Module`.
 - Add local PowerShell modules to the pipeline so they are automatically staged and imported into Azure Automation during deployment.
-- Generate starter GitHub Actions and Azure DevOps deployment pipelines with a single orchestrator script covering infrastructure, modules, runbooks, assets, and schedules.
+- Generate starter GitHub Actions, Azure DevOps, and GitLab CI deployment pipelines with a single orchestrator script covering infrastructure, runtime environment validation, modules, runbooks, assets, and schedules.
+- Catch a runbook assigned to a Runtime Environment that doesn't exist on the account before it reaches a failed deploy, both locally via an installable git pre-commit hook and as a fail-fast step in the generated CI/CD pipeline.
 
 ## Current Status
 
@@ -161,6 +162,15 @@ For Azure-backed validation:
 ```bash
 npm run test:e2e
 ```
+
+## Changelog
+
+### 1.50.x
+
+- **Validate CI/CD Pipeline** command: checks every runbook's assigned Runtime Environment against what actually exists on the Automation Account and reports any mismatch (the kind of typo that otherwise only surfaces as a raw Azure `BadRequest` mid-deploy).
+- Generated pipelines (GitHub Actions, Azure DevOps, GitLab CI) now run a **Validate Runtime Environment Assignments** step right after infrastructure/runtime-environment provisioning and before modules/runbooks deploy, so a bad assignment fails the job fast and clearly instead of deep inside `deploy-runbooks.ps1`.
+- **Install Git Pre-commit Hook** command: installs a local, offline pre-commit hook (via `core.hooksPath` pointed at `.githooks/`) that runs the same check against the last-synced manifest before a commit is even made.
+- Fixed: creating/deleting a Runtime Environment, updating its default packages, removing a Module from Azure, or deploying a local module into a Runtime Environment now refresh the corresponding `pipelines/jsons/*.json` manifest immediately, instead of leaving it stale until the next Generate/Sync CI/CD Pipeline. The same fix applies to creating/deleting Schedules and unlinking a runbook from a Schedule.
 
 ## Author
 

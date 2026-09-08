@@ -1,20 +1,20 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
-import type { AzureAutomationAccount, AzureService, RunbookSummary, RuntimeEnvironmentCreateRequest } from './azureService';
+import type { AzureAutomationAccount, AzureService, RunbookSummary, RuntimeEnvironmentCreateRequest, RuntimeEnvironmentSummary } from './azureService';
 import { AccountSectionItem, AutomationAccountItem, RunbookItem, RuntimeEnvironmentItem, SubscriptionItem } from './accountsTreeProvider';
 import type { AccountsTreeProvider } from './accountsTreeProvider';
-import { SUPPORTED_RUNTIME_VERSIONS } from './assetsShared';
+import { runtimeVersionChoices } from './assetsShared';
 import { runbookTypeForFilePath } from './workspaceManager';
 import type { WorkspaceManager } from './workspaceManager';
 import type { CreateRunbookPrefill, RunbookCommands } from './runbookCommands';
 import type { LocalRunner } from './localRunner';
 import type { CiCdGenerator } from './cicdGenerator';
-import type { RunbookFolderDecorationProvider } from './folderDecorationProvider';
+import type { RunbookFolderDecorationProvider, RunbookRuntimeDecorationProvider } from './folderDecorationProvider';
 import type { IconThemeManager } from './iconThemeManager';
 import type { AuthManager } from './authManager';
 import { WorkspaceRunbookItem, WorkspaceRunbooksTreeProvider } from './workspaceRunbooksTreeProvider';
-import { executeInstallModuleForLocalDebug } from './installModuleCommands';
+import { executeInstallModuleForLocalDebug, removeModuleFromPipelineManifests } from './installModuleCommands';
 import { executeDeployModuleToAzure } from './deployModuleCommands';
 import type { WorkspaceProtectionController } from './workspaceProtection';
 import { CLOUD_CONFIG } from './cloudConfig';
@@ -51,6 +51,7 @@ export interface RbCommandDeps {
   treeProvider: AccountsTreeProvider;
   workspaceRunbooksProvider: WorkspaceRunbooksTreeProvider;
   folderDecorations: RunbookFolderDecorationProvider;
+  runtimeDecorations: RunbookRuntimeDecorationProvider;
   iconTheme: IconThemeManager;
   workspaceProtection: WorkspaceProtectionController;
   commands: RunbookCommands;
@@ -197,6 +198,67 @@ export async function resolveWorkspaceRunbook(
   return runbook;
 }
 
+/**
+ * Resolves a runbook for an Execution Environment change. Unlike
+ * resolveWorkspaceRunbook this never fails on runbooks that only exist
+ * locally — those come back with localOnly: true so the caller persists the
+ * choice in workspace metadata instead of calling Azure.
+ */
+async function resolveRunbookForEnvironmentChange(
+  item: unknown,
+  azure: AzureService,
+  workspace: WorkspaceManager,
+  listCache: Map<string, RunbookSummary[]>
+): Promise<{ runbook: RunbookSummary; localOnly: boolean } | undefined> {
+  if (item instanceof RunbookItem) { return { runbook: item.runbook, localOnly: false }; }
+
+  const ref = extractRunbookRef(item);
+  if (!ref) { return undefined; }
+  const linked = workspace.getLinkedAccount(ref.accountName);
+  if (!linked) {
+    void vscode.window.showErrorMessage(
+      `Workspace account "${ref.accountName}" is not linked. Run "Initialize Runbook Workspace" for it first.`
+    );
+    return undefined;
+  }
+
+  let runbooks = listCache.get(ref.accountName);
+  if (!runbooks) {
+    try {
+      runbooks = await azure.listRunbooks(
+        linked.subscriptionId, linked.resourceGroup, linked.accountName, linked.subscriptionName
+      );
+    } catch {
+      runbooks = [];
+      // The Automation Account may not exist yet (common for local-first CI/CD
+      // workspaces). Still allow the user to persist an Execution Environment
+      // assignment locally so the pipeline can create/apply it later.
+    }
+    listCache.set(ref.accountName, runbooks);
+  }
+  const existing = runbooks.find(r => r.name === ref.runbookName);
+  if (existing) { return { runbook: existing, localOnly: false }; }
+
+  // Runbook only exists locally — set the execution environment in
+  // workspace metadata instead of failing with "no runbook found".
+  const meta = workspace.getRunbookMeta(ref.accountName)[ref.runbookName];
+  return {
+    runbook: {
+      name: ref.runbookName,
+      runbookType: meta?.runbookType
+        ?? (item instanceof WorkspaceRunbookItem ? item.runbookType : runbookTypeForFilePath(ref.filePath)),
+      state: 'New',
+      accountName: linked.accountName,
+      resourceGroupName: linked.resourceGroup,
+      subscriptionId: linked.subscriptionId,
+      subscriptionName: linked.subscriptionName,
+      accountLocation: linked.location,
+      runtimeEnvironment: meta?.runtimeEnvironment,
+    },
+    localOnly: true,
+  };
+}
+
 async function resolveOrCreateRunbookForDeployment(
   item: unknown,
   azure: AzureService,
@@ -227,6 +289,9 @@ async function resolveOrCreateRunbookForDeployment(
   );
   if (create !== 'Create Runbook') { return undefined; }
 
+  // Honor an execution environment the user already set locally (before first deploy).
+  const localMeta = workspace.getRunbookMeta(ref.accountName)[ref.runbookName];
+
   const created = await commands.createRunbook(
     linked.accountName,
     linked.resourceGroup,
@@ -235,6 +300,7 @@ async function resolveOrCreateRunbookForDeployment(
     {
       name: ref.runbookName,
       runbookType,
+      runtimeEnvironment: localMeta?.runtimeEnvironment,
     }
   );
   if (!created) { return undefined; }
@@ -304,7 +370,10 @@ async function parseDefaultPackagesInput(
   }
 }
 
-async function promptForRuntimeEnvironmentCreate(location: string): Promise<RuntimeEnvironmentCreateRequest | undefined> {
+async function promptForRuntimeEnvironmentCreate(
+  location: string,
+  existingRuntimes?: RuntimeEnvironmentSummary[]
+): Promise<RuntimeEnvironmentCreateRequest | undefined> {
   const name = await vscode.window.showInputBox({
     title: 'Runtime Environment Name',
     prompt: 'Azure Automation Runtime Environment name',
@@ -324,7 +393,7 @@ async function promptForRuntimeEnvironmentCreate(location: string): Promise<Runt
   );
   if (!language) { return; }
 
-  const versionOptions = (SUPPORTED_RUNTIME_VERSIONS[language.value] ?? []).map(v => ({ label: v, value: v }));
+  const versionOptions = runtimeVersionChoices(language.value, existingRuntimes).map(v => ({ label: v, value: v }));
   const version = await vscode.window.showQuickPick(versionOptions, {
     title: `Runtime Version - ${name}`,
   });
@@ -373,7 +442,7 @@ async function manageRuntimeEnvironments(
   if (!picked) { return false; }
 
   if (picked.value === '__create') {
-    const request = await promptForRuntimeEnvironmentCreate(account.location);
+    const request = await promptForRuntimeEnvironmentCreate(account.location, runtimes);
     if (!request) { return false; }
     try {
       await azure.createRuntimeEnvironment(account.subscriptionId, account.resourceGroupName, account.name, request);
@@ -1371,7 +1440,7 @@ export function registerRbCommands(deps: RbCommandDeps): vscode.Disposable[] {
   const {
     auth, azure, workspace, outputChannel,
     treeProvider, workspaceRunbooksProvider,
-    folderDecorations, iconTheme, workspaceProtection,
+    folderDecorations, runtimeDecorations, iconTheme, workspaceProtection,
     commands, runner, cicd, docgen, jobsPanel, schedulesPanel, assetsPanel, appPermissionsPanel,
   } = deps;
 
@@ -1470,6 +1539,7 @@ export function registerRbCommands(deps: RbCommandDeps): vscode.Disposable[] {
         );
         workspaceRunbooksProvider.refresh();
         folderDecorations.refresh();
+        runtimeDecorations.refresh();
         iconTheme.update();
       }
 
@@ -1507,6 +1577,7 @@ export function registerRbCommands(deps: RbCommandDeps): vscode.Disposable[] {
       treeProvider.refresh();
       workspaceRunbooksProvider.refresh();
       folderDecorations.refresh();
+      runtimeDecorations.refresh();
       iconTheme.update();
       await vscode.commands.executeCommand('workbench.files.action.refreshFilesExplorer');
       void vscode.window.showInformationMessage('ARW-managed local workspace content was deleted. Azure resources were not changed.');
@@ -1527,7 +1598,7 @@ export function registerRbCommands(deps: RbCommandDeps): vscode.Disposable[] {
     }),
 
     reg('runbookWorkbench.deployLocalModuleToAzure', async (item: unknown) => {
-      await executeDeployModuleToAzure(item, auth, azure, workspace, outputChannel);
+      await executeDeployModuleToAzure(item, auth, azure, workspace, outputChannel, cicd);
     }),
 
     reg('runbookWorkbench.deleteLocalModule', async (item: unknown) => {
@@ -1542,6 +1613,8 @@ export function registerRbCommands(deps: RbCommandDeps): vscode.Disposable[] {
       await workspaceProtection.runWithoutProtection(async () => {
         fs.rmSync(item.fsPath, { recursive: true, force: true });
       });
+      // Keep every linked account's modules.<account>.json manifest in sync with the cache
+      await removeModuleFromPipelineManifests(cicd, outputChannel, moduleName);
       await vscode.commands.executeCommand('workbench.files.action.refreshFilesExplorer');
     }),
 
@@ -1589,6 +1662,7 @@ export function registerRbCommands(deps: RbCommandDeps): vscode.Disposable[] {
       treeProvider.refresh();
       workspaceRunbooksProvider.refresh();
       folderDecorations.refresh();
+      runtimeDecorations.refresh();
       iconTheme.update();
     }),
 
@@ -1628,6 +1702,7 @@ export function registerRbCommands(deps: RbCommandDeps): vscode.Disposable[] {
         treeProvider.refresh();
         workspaceRunbooksProvider.refresh();
         iconTheme.update();
+        runtimeDecorations.refresh();
         return;
       }
 
@@ -1660,6 +1735,7 @@ export function registerRbCommands(deps: RbCommandDeps): vscode.Disposable[] {
       treeProvider.refresh();
       workspaceRunbooksProvider.refresh();
       iconTheme.update();
+      runtimeDecorations.refresh();
     }),
 
     reg('runbookWorkbench.uploadAsDraft', async (item: unknown, allItems: unknown) => {
@@ -1671,6 +1747,7 @@ export function registerRbCommands(deps: RbCommandDeps): vscode.Disposable[] {
         treeProvider.refresh();
         workspaceRunbooksProvider.refresh();
         iconTheme.update();
+        runtimeDecorations.refresh();
         return;
       }
 
@@ -1696,6 +1773,7 @@ export function registerRbCommands(deps: RbCommandDeps): vscode.Disposable[] {
       treeProvider.refresh();
       workspaceRunbooksProvider.refresh();
       iconTheme.update();
+      runtimeDecorations.refresh();
     }),
 
     reg('runbookWorkbench.diffRunbook', async (item: unknown) => {
@@ -1946,6 +2024,20 @@ export function registerRbCommands(deps: RbCommandDeps): vscode.Disposable[] {
       await cicd.generate(accountName);
     }),
 
+    reg('runbookWorkbench.syncCiCd', async (_item: unknown) => {
+      const accountName = getAccountNameFromExplorerUri(_item);
+      await cicd.sync(accountName);
+    }),
+
+    reg('runbookWorkbench.validateCiCd', async (_item: unknown) => {
+      const accountName = getAccountNameFromExplorerUri(_item);
+      await cicd.validate(accountName);
+    }),
+
+    reg('runbookWorkbench.installGitHooks', async () => {
+      await cicd.installPreCommitHook();
+    }),
+
     reg('runbookWorkbench.generateDocumentation', async (item: unknown) => {
       const account = resolveAutomationAccountFromItem(item, workspace);
       if (!account) { return; }
@@ -1982,6 +2074,7 @@ export function registerRbCommands(deps: RbCommandDeps): vscode.Disposable[] {
           await commands.fetchAllForAccount(account!);
           workspaceRunbooksProvider.refresh();
           folderDecorations.refresh();
+          runtimeDecorations.refresh();
           iconTheme.update();
           await vscode.commands.executeCommand('workbench.files.action.refreshFilesExplorer');
         }
@@ -1992,30 +2085,35 @@ export function registerRbCommands(deps: RbCommandDeps): vscode.Disposable[] {
       const account = resolveAutomationAccountFromItem(item, workspace);
       if (!account) { return; }
       try {
-        const changed = await manageRuntimeEnvironments(azure, account, outputChannel);
-        if (!changed) { return; }
-        await commands.fetchAllForAccount(account);
-        treeProvider.refresh();
-        workspaceRunbooksProvider.refresh();
-        folderDecorations.refresh();
-        iconTheme.update();
+        await assetsPanel.openForAccount(account, 'runtimeEnvironments');
       } catch (err) {
         outputChannel.appendLine(`[runtime-environment-error] ${account.name}: ${errMessage(err)}`);
         void vscode.window.showErrorMessage(`Failed to manage Runtime Environments for "${account.name}": ${errMessage(err)}`);
       }
     }),
 
-    reg('runbookWorkbench.changeRunbookRuntimeEnvironment', async (item: unknown) => {
-      const runbook = await resolveRunbook(item, azure, workspace);
-      if (!runbook) { return; }
-      await commands.changeRunbookRuntimeEnvironment(runbook);
+    reg('runbookWorkbench.changeRunbookRuntimeEnvironment', async (item: unknown, allItems: unknown) => {
+      const selectedItems = Array.isArray(allItems) && allItems.length > 1 ? allItems : [item];
+
+      // Cache the per-account runbook list so a multi-selection only lists once.
+      const listCache = new Map<string, RunbookSummary[]>();
+      const targets: Array<{ runbook: RunbookSummary; localOnly: boolean }> = [];
+      for (const selected of selectedItems) {
+        const target = await resolveRunbookForEnvironmentChange(selected, azure, workspace, listCache);
+        if (target) { targets.push(target); }
+      }
+      if (targets.length === 0) { return; }
+
+      await commands.changeRunbookRuntimeEnvironmentBulk(targets);
       treeProvider.refresh();
       workspaceRunbooksProvider.refresh();
       iconTheme.update();
+      folderDecorations.refresh();
+      runtimeDecorations.refresh();
     }),
 
     reg('runbookWorkbench.installModuleForLocalDebug', async (item: unknown) => {
-      await executeInstallModuleForLocalDebug(resolveCommandItemOrActiveEditor(item), runner, outputChannel);
+      await executeInstallModuleForLocalDebug(resolveCommandItemOrActiveEditor(item), runner, outputChannel, undefined, cicd);
     }),
 
     reg('runbookWorkbench.showInPortal', async (item: unknown) => {

@@ -30,9 +30,25 @@ export interface LinkedAccount {
   sync?: Record<string, string>;
 }
 
+/**
+ * Provenance marker written into each cached module's version folder
+ * (.settings/cache/modules/<Name>/<Version>/). Records whether the module came
+ * from the PowerShell Gallery (deployable by URI — no zip needed) or a local
+ * file/folder import (must be zipped and staged for deployment).
+ */
+export const MODULE_SOURCE_MARKER = '.module-source.json';
+
+export interface ModuleSourceMarker {
+  source: 'gallery' | 'local';
+  name: string;
+  version: string;
+  uri?: string;
+}
+
 export interface RunbookMetadata {
   runbookType: string;
   runtimeEnvironment?: string;
+  runtimeEnvironmentVersion?: string;
 }
 
 export interface WorkspaceRunbookFile {
@@ -404,10 +420,6 @@ export class WorkspaceManager {
         target: path.join(this.pipelineTemplatesDir, 'modules.manifest.json.template'),
       },
       {
-        source: path.join(this.extensionPath, 'resources', 'pipeline-templates', 'certificates.manifest.json.template'),
-        target: path.join(this.pipelineTemplatesDir, 'certificates.manifest.json.template'),
-      },
-      {
         source: path.join(this.extensionPath, 'resources', 'pipeline-templates', 'scripts', 'deploy-runbooks.ps1'),
         target: path.join(this.pipelineTemplatesDir, 'scripts', 'deploy-runbooks.ps1'),
       },
@@ -516,13 +528,27 @@ export class WorkspaceManager {
   }
 
   /** Persists runbook metadata so explorer decorations and tree labels can show execution details. */
-  setRunbookMeta(accountName: string, runbookName: string, runbookType: string, runtimeEnvironment?: string): void {
+  setRunbookMeta(
+    accountName: string,
+    runbookName: string,
+    runbookType: string,
+    runtimeEnvironment?: string,
+    runtimeEnvironmentVersion?: string
+  ): void {
     const accounts = this.getLinkedAccounts();
     const account = accounts.find(item => item.accountName === accountName);
     if (!account) { return; }
     account.runbooks ??= {};
+    // Preserve a previously stored version when the caller only knows the
+    // environment name (e.g. fetch flows — Azure runbooks carry just the name).
+    if (runtimeEnvironment && !runtimeEnvironmentVersion) {
+      const existing = account.runbooks[runbookName];
+      if (typeof existing === 'object' && existing.runtimeEnvironment === runtimeEnvironment) {
+        runtimeEnvironmentVersion = existing.runtimeEnvironmentVersion;
+      }
+    }
     account.runbooks[runbookName] = runtimeEnvironment
-      ? { runbookType, runtimeEnvironment }
+      ? { runbookType, runtimeEnvironment, ...(runtimeEnvironmentVersion ? { runtimeEnvironmentVersion } : {}) }
       : { runbookType };
     this.writeLinkedAccounts(accounts);
   }
@@ -532,6 +558,20 @@ export class WorkspaceManager {
     const account = accounts.find(item => item.accountName === accountName);
     if (!account?.runbooks?.[runbookName]) { return; }
     delete account.runbooks[runbookName];
+    this.writeLinkedAccounts(accounts);
+  }
+
+  /**
+   * Corrects the resource group recorded for a linked account (e.g. the Generate
+   * CI/CD Pipeline confirmation step catching a stale/typo'd value). Safe to update
+   * in place — unlike the account name, the resource group isn't part of any local
+   * folder path, so every other feature (fetch, publish, manifests) picks it up too.
+   */
+  updateLinkedAccountResourceGroup(accountName: string, resourceGroup: string): void {
+    const accounts = this.getLinkedAccounts();
+    const account = accounts.find(item => item.accountName === accountName);
+    if (!account || account.resourceGroup === resourceGroup) { return; }
+    account.resourceGroup = resourceGroup;
     this.writeLinkedAccounts(accounts);
   }
 
@@ -597,6 +637,12 @@ export class WorkspaceManager {
     fs.writeFileSync(this.localSettingsPath, JSON.stringify(file, null, 2), 'utf8');
   }
 
+  /**
+   * Single-value, per-machine PnP App ID (local.settings.json is gitignored). Still
+   * used as-is by Local Run/Debug mock rendering, which only ever deals with one
+   * tenant at a time. Also serves as the one-time migration source for
+   * getGraphAppId()'s per-tenant, committed storage below.
+   */
   getGlobalPnPAppId(): string {
     return this.readLocalSettingsFile().PnPAppId ?? '';
   }
@@ -604,6 +650,49 @@ export class WorkspaceManager {
   setGlobalPnPAppId(pnpAppId: string): void {
     const current = this.readLocalSettingsFile();
     this.writeLocalSettingsFile({ ...current, PnPAppId: pnpAppId });
+  }
+
+  private get graphAppsFilePath(): string {
+    return path.join(this.settingsDir, 'graphApps.json');
+  }
+
+  private readGraphAppsFile(): Record<string, string> {
+    if (!fs.existsSync(this.graphAppsFilePath)) { return {}; }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.graphAppsFilePath, 'utf8')) as unknown;
+      return (parsed && typeof parsed === 'object') ? parsed as Record<string, string> : {};
+    } catch {
+      return {};
+    }
+  }
+
+  private writeGraphAppsFile(map: Record<string, string>): void {
+    fs.mkdirSync(this.settingsDir, { recursive: true });
+    fs.writeFileSync(this.graphAppsFilePath, JSON.stringify(map, null, 2) + '\n', 'utf8');
+  }
+
+  /**
+   * The Graph client (PnP) app registration is tenant-scoped — an app created in one
+   * tenant can't serve another — so it's stored per tenant in a committed file
+   * (.settings/graphApps.json) rather than the single gitignored value it used to be.
+   * That also means the whole team and CI share one registration per tenant instead
+   * of every machine bootstrapping its own. Falls back to (and migrates) the legacy
+   * global value from local.settings.json when no per-tenant entry exists yet.
+   */
+  getGraphAppId(tenantId: string): string {
+    if (!tenantId) { return this.getGlobalPnPAppId(); }
+    const map = this.readGraphAppsFile();
+    if (map[tenantId]) { return map[tenantId]; }
+    const legacy = this.getGlobalPnPAppId();
+    if (legacy) { this.setGraphAppId(tenantId, legacy); }
+    return legacy;
+  }
+
+  setGraphAppId(tenantId: string, pnpAppId: string): void {
+    if (!tenantId) { return; }
+    const map = this.readGraphAppsFile();
+    map[tenantId] = pnpAppId;
+    this.writeGraphAppsFile(map);
   }
 
   readLocalSettings(accountName: string): LocalSettings {

@@ -1,29 +1,120 @@
+import * as fs from 'fs';
+import * as path from 'path';
 import type { AzureAutomationAccount, AzureService } from './azureService';
 import type { TabState, RuntimeEnvironmentItem } from './assetsShared';
-import { esc, renderTabToolbar, SUPPORTED_RUNTIME_VERSIONS } from './assetsShared';
+import { esc, errMsg, isAzureResourceNotFoundError, renderTabToolbar, runtimeVersionChoices, SUPPORTED_RUNTIME_VERSIONS } from './assetsShared';
+import type { WorkspaceManager } from './workspaceManager';
 
 const RUNTIME_VERSIONS = SUPPORTED_RUNTIME_VERSIONS;
 
 export async function loadRuntimeEnvironments(
   azure: AzureService,
-  account: AzureAutomationAccount
+  account: AzureAutomationAccount,
+  workspace?: WorkspaceManager
 ): Promise<TabState<RuntimeEnvironmentItem>> {
+  const localItems = workspace ? readLocalRuntimeEnvironments(workspace, account.name) : [];
   try {
-    const items = await azure.listRuntimeEnvironments(account.subscriptionId, account.resourceGroupName, account.name);
-    return {
-      items: items.map(item => ({
+    const azureItems = await azure.listRuntimeEnvironments(account.subscriptionId, account.resourceGroupName, account.name);
+    const localByName = new Map(localItems.map(item => [item.name.toLowerCase(), item]));
+    const merged = new Map<string, RuntimeEnvironmentItem>();
+
+    for (const item of localItems) {
+      merged.set(item.name.toLowerCase(), item);
+    }
+
+    for (const item of azureItems) {
+      const key = item.name.toLowerCase();
+      const local = localByName.get(key);
+      merged.set(key, {
         name: item.name,
-        language: item.language,
-        version: item.version,
-        description: item.description,
+        language: item.language ?? local?.language,
+        version: item.version ?? local?.version,
+        description: item.description ?? local?.description,
         provisioningState: item.provisioningState,
-        defaultPackages: item.defaultPackages,
-      })),
+        defaultPackages: item.defaultPackages ?? local?.defaultPackages,
+        source: local ? 'both' : 'azure',
+        inLocal: Boolean(local),
+        inAzure: true,
+      });
+    }
+
+    const items = [...merged.values()].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+    return {
+      items,
       loading: false,
     };
   } catch (e) {
-    return { items: [], loading: false, error: e instanceof Error ? e.message : String(e) };
+    if (localItems.length > 0 || isAzureResourceNotFoundError(e)) {
+      return { items: localItems, loading: false };
+    }
+    return { items: [], loading: false, error: errMsg(e) };
   }
+}
+
+function runtimeManifestPath(workspace: WorkspaceManager, accountName: string): string {
+  return path.join(workspace.accountDirForAccount(accountName), 'pipelines', 'jsons', `runtimeEnvironments.${accountName}.json`);
+}
+
+function normalizeRuntimeEnvironment(item: Partial<RuntimeEnvironmentItem> & { name?: string }): RuntimeEnvironmentItem | undefined {
+  const name = item.name?.trim();
+  if (!name) { return undefined; }
+  return {
+    name,
+    language: item.language,
+    version: item.version,
+    description: item.description,
+    provisioningState: item.provisioningState,
+    defaultPackages: item.defaultPackages,
+    source: 'local',
+    inLocal: true,
+    inAzure: false,
+  };
+}
+
+export function readLocalRuntimeEnvironments(workspace: WorkspaceManager, accountName: string): RuntimeEnvironmentItem[] {
+  const manifestPath = runtimeManifestPath(workspace, accountName);
+  if (!fs.existsSync(manifestPath)) { return []; }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+      runtimeEnvironments?: Array<Partial<RuntimeEnvironmentItem> & { name?: string }>;
+    };
+    return (parsed.runtimeEnvironments ?? [])
+      .map(normalizeRuntimeEnvironment)
+      .filter((item): item is RuntimeEnvironmentItem => Boolean(item))
+      .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+  } catch {
+    return [];
+  }
+}
+
+export function upsertLocalRuntimeEnvironment(
+  workspace: WorkspaceManager,
+  accountName: string,
+  item: RuntimeEnvironmentItem
+): void {
+  const manifestPath = runtimeManifestPath(workspace, accountName);
+  const existing = readLocalRuntimeEnvironments(workspace, accountName);
+  const key = item.name.toLowerCase();
+  const next = [
+    ...existing.filter(env => env.name.toLowerCase() !== key),
+    { ...item, source: undefined, inLocal: undefined, inAzure: undefined, provisioningState: undefined },
+  ].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+  fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
+  fs.writeFileSync(manifestPath, JSON.stringify({ runtimeEnvironments: next }, null, 2) + '\n', 'utf8');
+}
+
+export function removeLocalRuntimeEnvironment(
+  workspace: WorkspaceManager,
+  accountName: string,
+  name: string
+): void {
+  const manifestPath = runtimeManifestPath(workspace, accountName);
+  if (!fs.existsSync(manifestPath)) { return; }
+  const next = readLocalRuntimeEnvironments(workspace, accountName)
+    .filter(env => env.name.toLowerCase() !== name.toLowerCase())
+    .map(env => ({ ...env, source: undefined, inLocal: undefined, inAzure: undefined }));
+  fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
+  fs.writeFileSync(manifestPath, JSON.stringify({ runtimeEnvironments: next }, null, 2) + '\n', 'utf8');
 }
 
 export function renderRuntimeEnvironmentsPane(state: TabState<RuntimeEnvironmentItem>): string {
@@ -42,6 +133,12 @@ export function renderRuntimeEnvironmentsPane(state: TabState<RuntimeEnvironment
         const packages = item.defaultPackages && Object.keys(item.defaultPackages).length > 0
           ? Object.entries(item.defaultPackages).map(([name, version]) => `${name}@${version}`).join(', ')
           : '';
+        const source = item.source ?? (item.inLocal && item.inAzure ? 'both' : item.inLocal ? 'local' : 'azure');
+        const sourceBadge = source === 'local'
+          ? `<span class="cell-tag mod-local" title="Exists only in the local pipeline manifest">Local only</span>`
+          : source === 'both'
+            ? `<span class="cell-tag mod-both" title="Exists in the local pipeline manifest and in Azure">Local + Azure</span>`
+            : `<span class="cell-tag mod-azure" title="Exists in Azure">Azure</span>`;
         return `
         <div class="grid-row cols-runtimes" data-tab="runtimeEnvironments" data-name="${esc(item.name)}" data-search="${esc([
           item.name,
@@ -49,12 +146,14 @@ export function renderRuntimeEnvironmentsPane(state: TabState<RuntimeEnvironment
           item.version,
           item.description,
           item.provisioningState,
+          source,
           packages,
         ].filter(Boolean).join(' ').toLowerCase())}">
           <div class="cb-col"><input class="row-cb" type="checkbox" value="${esc(item.name)}" /></div>
           <div class="cell cell-name">${esc(item.name)}</div>
           <div class="cell cell-muted">${esc([item.language, item.version].filter(Boolean).join(' '))}</div>
           <div class="cell cell-muted">${esc(packages || item.description || '')}</div>
+          <div class="cell">${sourceBadge}</div>
           <div class="cell">${item.provisioningState ? `<span class="cell-tag">${esc(item.provisioningState)}</span>` : ''}</div>
         </div>`;
       }).join('');
@@ -68,6 +167,7 @@ export function renderRuntimeEnvironmentsPane(state: TabState<RuntimeEnvironment
         <div class="cell">Name</div>
         <div class="cell">Runtime</div>
         <div class="cell">Packages / Description</div>
+        <div class="cell">Source</div>
         <div class="cell">State</div>
       </div>
       ${rows}
@@ -76,11 +176,15 @@ export function renderRuntimeEnvironmentsPane(state: TabState<RuntimeEnvironment
 
 // ── Form rendering ────────────────────────────────────────────────────────────
 
-export function renderRuntimeEnvironmentsFormBody(prefill: Record<string, unknown>): string {
+export function renderRuntimeEnvironmentsFormBody(
+  prefill: Record<string, unknown>,
+  existingItems?: RuntimeEnvironmentItem[]
+): string {
   const name     = esc(String(prefill['name']        ?? ''));
   const language = esc(String(prefill['language']    ?? ''));
   const version  = esc(String(prefill['version']     ?? ''));
   const desc     = esc(String(prefill['description'] ?? ''));
+  const target   = String(prefill['target']          ?? 'auto');
 
   // Normalise package map from either source (prefill arrays on error-restore, or Record on edit)
   let pkgMap: Record<string, string> = {};
@@ -94,9 +198,10 @@ export function renderRuntimeEnvironmentsFormBody(prefill: Record<string, unknow
 
   const allLanguages = Object.keys(RUNTIME_VERSIONS);
 
-  // Render version options for the currently selected language (or all, hidden)
+  // Render version options for the currently selected language (or all, hidden).
+  // Baseline versions merged with those seen on the account's environments.
   const versionSections = allLanguages.map(lang => {
-    const versions = RUNTIME_VERSIONS[lang];
+    const versions = runtimeVersionChoices(lang, existingItems);
     return `<div id="ver-opts-${lang}" class="ver-opts"${language !== lang ? ' style="display:none"' : ''}>
       <select class="form-input" id="f-version">
         <option value="" disabled ${version === '' ? 'selected' : ''}>Select version…</option>
@@ -138,6 +243,14 @@ export function renderRuntimeEnvironmentsFormBody(prefill: Record<string, unknow
     <div class="form-field">
       <label class="form-label">Description</label>
       <input class="form-input" id="f-description" type="text" value="${desc}" placeholder="Optional description" />
+    </div>
+    <div class="form-field">
+      <label class="form-label required">Create In</label>
+      <select class="form-input" id="f-target">
+        <option value="auto"${target === 'auto' ? ' selected' : ''}>Auto - Azure if available, otherwise local</option>
+        <option value="local"${target === 'local' ? ' selected' : ''}>Local manifest only</option>
+        <option value="azure"${target === 'azure' ? ' selected' : ''}>Azure only</option>
+      </select>
     </div>
     <div class="form-field">
       <label class="form-label">Default Packages</label>
@@ -195,6 +308,7 @@ export const RUNTIME_ENVIRONMENTS_FORM_SCRIPT = `
         language:        langSelect?.value                               || '',
         version:         versionEl?.value                                || '',
         description:     document.getElementById('f-description')?.value || '',
+        target:          document.getElementById('f-target')?.value      || 'auto',
         packageKeys:     pkgNames,
         packageVersions: pkgVers,
       }});

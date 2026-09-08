@@ -42,7 +42,7 @@ This is useful when the folder open in VS Code is not the directory where runboo
 
 These files are not extension settings, but they matter for configuration and day-to-day use:
 
-- `local.settings.json` - Stores mock Automation variables, credentials, and connections per linked account.
+- `local.settings.json` - Stores mock Automation variables, credentials, connections, and certificates (including `Base64`/`Password`) per linked account. This is also the source deploy-assets.ps1/py read from in CI/CD, so it should never be committed — deliver it to pipelines as a secure file/secret instead (see [Workflow.md](Workflow.md)).
 - `.settings/aaccounts.json` - Stores linked Automation Account metadata, per-account `runbooks` type metadata, and per-account `sync` deploy hashes.
 - `.settings/cache/workspace-cache/` - Stores fetched non-runbook account data as JSON.
 - `.settings/mocks/` - Seeded source templates for local mocks.

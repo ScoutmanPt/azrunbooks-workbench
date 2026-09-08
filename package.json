@@ -2,7 +2,7 @@
   "name": "azure-rbs-workbench",
   "displayName": "Azure Runbooks Workbench.",
   "description": "A modern Azure Automation Runbook developer experience - workspace-first, MSAL auth, local execution with asset mocking, and CI/CD generation.",
-  "version": "1.36.0",
+  "version": "1.5.20",
   "publisher": "pdragon",
   "repository": {
     "type": "git",
@@ -26,7 +26,12 @@
   "extensionDependencies": [
     "ms-vscode.powershell"
   ],
-  "activationEvents": [],
+  "activationEvents": [
+    "workspaceContains:.settings/aaccounts.json",
+    "workspaceContains:aaccounts.json",
+    "workspaceContains:.rb-workb/aaccounts.json",
+    "workspaceContains:aaccounts/.settings/aaccounts.json"
+  ],
   "main": "./dist/extension.js",
   "contributes": {
     "submenus": [
@@ -254,6 +259,24 @@
         "title": "Generate CI/CD Pipeline",
         "category": "Runbook Workbench",
         "icon": "$(github-action)"
+      },
+      {
+        "command": "runbookWorkbench.syncCiCd",
+        "title": "Sync CI/CD Pipeline",
+        "category": "Runbook Workbench",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "runbookWorkbench.validateCiCd",
+        "title": "Validate CI/CD Pipeline",
+        "category": "Runbook Workbench",
+        "icon": "$(checklist)"
+      },
+      {
+        "command": "runbookWorkbench.installGitHooks",
+        "title": "Install Git Pre-commit Hook",
+        "category": "Runbook Workbench",
+        "icon": "$(git-commit)"
       },
       {
         "command": "runbookWorkbench.generateDocumentation",
@@ -555,6 +578,18 @@
           "group": "runbookWorkbench_4_pipeline@0"
         },
         {
+          "command": "runbookWorkbench.syncCiCd",
+          "group": "runbookWorkbench_4_pipeline@1"
+        },
+        {
+          "command": "runbookWorkbench.validateCiCd",
+          "group": "runbookWorkbench_4_pipeline@2"
+        },
+        {
+          "command": "runbookWorkbench.installGitHooks",
+          "group": "runbookWorkbench_4_pipeline@3"
+        },
+        {
           "command": "runbookWorkbench.generateDocumentation",
           "group": "runbookWorkbench_5_docs@0"
         },
@@ -665,8 +700,8 @@
     }
   },
   "scripts": {
-    "prebuild": "node scripts/bump-minor.mjs",
     "build": "npm run bundle",
+    "prebundle": "node scripts/bump-patch.mjs",
     "bundle": "node esbuild.config.mjs",
     "watch": "node esbuild.config.mjs --watch",
     "vscode:prepublish": "npm run bundle",

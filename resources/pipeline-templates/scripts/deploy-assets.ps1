@@ -1,22 +1,30 @@
 <#
 .SYNOPSIS
   Deploys Automation assets (variables, credentials, connections, certificates)
-  via the Azure REST API.  Values are read from local.settings.json.
-  Certificates are read from <PipelineRoot>/jsons/certificates.<AccountName>.json (optional).
+  via the Azure REST API. All values, including certificate base64Value/password,
+  are read from local.settings.json — the same gitignored file used for every
+  other secret-bearing asset, delivered to CI/CD as a secure file/secret.
 
 .PARAMETER AccountName        Name of the Automation Account.
 .PARAMETER ResourceGroup      Resource group containing the account.
 .PARAMETER SubscriptionId     Azure subscription ID.
 .PARAMETER LocalSettingsPath  Path to local.settings.json.
-.PARAMETER PipelineRoot       Folder whose jsons/ subfolder may contain certificates.<AccountName>.json (optional).
+.PARAMETER AssetScope         Which assets to deploy: All or Certificates.
+.PARAMETER SettingsAccountName Account name to read from local.settings.json.
+                               Defaults to AccountName.
 #>
 param(
   [Parameter(Mandatory)] [string] $AccountName,
   [Parameter(Mandatory)] [string] $ResourceGroup,
   [Parameter(Mandatory)] [string] $SubscriptionId,
   [Parameter(Mandatory)] [string] $LocalSettingsPath,
-  [string] $PipelineRoot = ''
+  [ValidateSet('All', 'Certificates')] [string] $AssetScope = 'All',
+  [string] $SettingsAccountName = ''
 )
+
+if (-not $SettingsAccountName) {
+  $SettingsAccountName = $AccountName
+}
 
 # ── Load settings ──────────────────────────────────────────────────────────────
 if (-not (Test-Path $LocalSettingsPath)) {
@@ -25,12 +33,12 @@ if (-not (Test-Path $LocalSettingsPath)) {
 }
 
 $allSettings     = Get-Content $LocalSettingsPath -Raw | ConvertFrom-Json
-$accountSettings = @($allSettings) |
-                   Where-Object { $_.accountName -eq $AccountName } |
+$accountSettings = @($allSettings.aaccounts) |
+                   Where-Object { $_.accountName -eq $SettingsAccountName } |
                    Select-Object -First 1
 
 if (-not $accountSettings) {
-  Write-Host "No settings for '$AccountName' in $LocalSettingsPath — skipping assets."
+  Write-Host "No settings for '$SettingsAccountName' in $LocalSettingsPath — skipping assets."
   exit 0
 }
 
@@ -40,7 +48,7 @@ $apiVer  = 'api-version=2023-11-01'
 $headers = 'Content-Type=application/json'
 
 # ── Variables ─────────────────────────────────────────────────────────────────
-if ($accountSettings.Assets.Variables) {
+if ($AssetScope -eq 'All' -and $accountSettings.Assets.Variables) {
   foreach ($entry in $accountSettings.Assets.Variables.PSObject.Properties) {
     Write-Host "-> Variable: $($entry.Name)"
     $body = @{
@@ -60,7 +68,7 @@ if ($accountSettings.Assets.Variables) {
 }
 
 # ── Credentials ───────────────────────────────────────────────────────────────
-if ($accountSettings.Assets.Credentials) {
+if ($AssetScope -eq 'All' -and $accountSettings.Assets.Credentials) {
   foreach ($entry in $accountSettings.Assets.Credentials.PSObject.Properties) {
     Write-Host "-> Credential: $($entry.Name)"
     $body = @{
@@ -80,7 +88,7 @@ if ($accountSettings.Assets.Credentials) {
 }
 
 # ── Connections ───────────────────────────────────────────────────────────────
-if ($accountSettings.Assets.Connections) {
+if ($AssetScope -eq 'All' -and $accountSettings.Assets.Connections) {
   foreach ($entry in $accountSettings.Assets.Connections.PSObject.Properties) {
     $connectionType = ''
     $description    = ''
@@ -111,32 +119,41 @@ if ($accountSettings.Assets.Connections) {
 }
 
 # ── Certificates ──────────────────────────────────────────────────────────────
-if ($PipelineRoot) {
-  $certsManifest = Join-Path $PipelineRoot 'jsons' ("certificates.{0}.json" -f $AccountName)
-  if (Test-Path $certsManifest) {
-    $certData     = Get-Content $certsManifest -Raw | ConvertFrom-Json
-    $certificates = @($certData.certificates)
+if ($accountSettings.Assets.Certificates) {
+  foreach ($entry in $accountSettings.Assets.Certificates.PSObject.Properties) {
+    $cert = $entry.Value
+    $base64Value = [string]$cert.Base64
 
-    foreach ($cert in $certificates) {
-      Write-Host "-> Certificate: $($cert.name)"
-      $certProps = @{
-        base64Value  = [string]$cert.base64Value
-        isExportable = if ($null -ne $cert.isExportable) { [bool]$cert.isExportable } else { $false }
-        description  = if ($cert.description) { [string]$cert.description } else { '' }
-      }
-      if ($cert.thumbprint) { $certProps.thumbprint = [string]$cert.thumbprint }
-
-      $body = @{
-        name       = $cert.name
-        properties = $certProps
-      } | ConvertTo-Json -Depth 5 -Compress
-
-      az rest --method put `
-        --url "$baseUrl/certificates/$($cert.name)?$apiVer" `
-        --body $body --headers $headers --subscription $SubscriptionId
-
-      if ($LASTEXITCODE -ne 0) { Write-Error "Failed: certificate '$($cert.name)'" }
+    if (-not $base64Value) {
+      Write-Host "-> Skipping certificate '$($entry.Name)': no Base64 value set in local.settings.json."
+      continue
     }
+
+    try {
+      [void][Convert]::FromBase64String($base64Value)
+    } catch {
+      Write-Warning "Skipping certificate '$($entry.Name)': Base64 is not valid Base64."
+      continue
+    }
+
+    Write-Host "-> Certificate: $($entry.Name)"
+    $certProps = @{
+      base64Value  = $base64Value
+      isExportable = ([string]$cert.IsExportable) -eq 'true'
+      description  = [string]($cert.__description ?? '')
+    }
+    if ($cert.Password) { $certProps.password = [string]$cert.Password }
+
+    $body = @{
+      name       = $entry.Name
+      properties = $certProps
+    } | ConvertTo-Json -Depth 5 -Compress
+
+    az rest --method put `
+      --url "$baseUrl/certificates/$($entry.Name)?$apiVer" `
+      --body $body --headers $headers --subscription $SubscriptionId
+
+    if ($LASTEXITCODE -ne 0) { Write-Error "Failed: certificate '$($entry.Name)'" }
   }
 }
 

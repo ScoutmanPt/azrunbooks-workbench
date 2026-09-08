@@ -8,6 +8,19 @@ import { AzureCloudName, CLOUD_CONFIG } from './cloudConfig';
  * TokenCredential implementation backed by vscode.authentication.getSession.
  * No dependency on @azure/identity or any Azure extension.
  */
+/** Extracts the tenant id (tid claim) from a JWT access token. */
+function decodeTid(token: string): string | undefined {
+  try {
+    const parts = token.split('.');
+    if (parts.length < 2) { return undefined; }
+    const pad = parts[1].length % 4 === 0 ? '' : '='.repeat(4 - (parts[1].length % 4));
+    const decoded = Buffer.from(parts[1].replace(/-/g, '+').replace(/_/g, '/') + pad, 'base64').toString('utf8');
+    return (JSON.parse(decoded) as Record<string, unknown>).tid as string | undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 class VsCodeSessionCredential implements TokenCredential {
   constructor(private readonly getTokenValue: (scopes: string | string[]) => Promise<string | undefined>) {}
 
@@ -33,7 +46,6 @@ export class AuthManager {
   private _session: vscode.AuthenticationSession | undefined;
   private _suppressSilentSignIn = false;
   private _pnpAppId: string | undefined;
-  private _pnpGraphToken: { token: string; expiresAt: number } | undefined;
   private readonly _onDidSignInChange = new vscode.EventEmitter<boolean>();
   readonly onDidSignInChange = this._onDidSignInChange.event;
 
@@ -134,124 +146,88 @@ export class AuthManager {
 
   /** Returns a Bearer token scoped to Microsoft Graph.
    *
-   * VS Code's Microsoft auth provider uses a Microsoft first-party app ID which
-   * cannot request explicit Graph delegated scopes (AADSTS65002). We therefore
-   * only request /.default through VS Code auth and rely on the Azure CLI
-   * fallback (az account get-access-token --resource graph) for tenants that
-   * need Application.ReadWrite.All or Directory.Read.All.
+   * All Graph tokens come from VS Code's Microsoft auth provider. The built-in
+   * VS Code app cannot hold directory permissions (first-party preauthorization,
+   * AADSTS65002), so directory work uses the user's own app registration (the
+   * PnP App ID) via the provider's VSCODE_CLIENT_ID / VSCODE_TENANT scope
+   * modifiers. That app registration needs the redirect URI
+   * https://vscode.dev/redirect under "Mobile and desktop applications".
    */
-  setPnpAppId(id: string): void { this._pnpAppId = id || undefined; this._pnpGraphToken = undefined; }
+  setPnpAppId(id: string): void { this._pnpAppId = id || undefined; }
 
-  async getGraphToken(pnpAppId?: string): Promise<string> {
-    pnpAppId ??= this._pnpAppId;
-    const cloud = this.getCloudName();
-    const base = CLOUD_CONFIG[cloud].graphEndpoint;
+  async getGraphToken(tenantId?: string): Promise<string> {
+    const base = CLOUD_CONFIG[this.getCloudName()].graphEndpoint;
+    const tenant = tenantId ?? this.getTenantIdFromSession();
 
-    // VS Code is a Microsoft first-party app — AADSTS65002 prevents it from requesting
-    // explicit Graph scopes against another first-party resource. Only /.default works.
-
-    // 1. Try Azure CLI — most reliable path for elevated Graph permissions.
-    const cliToken = this.getAzureCliAccessToken(base);
-    if (cliToken) { return cliToken; }
-
-    // 2. Device code flow using the user's PnP app registration — tried before /.default
-    //    because /.default on the VS Code app never has Application.Read.All.
-    if (pnpAppId) {
-      if (this._pnpGraphToken && this._pnpGraphToken.expiresAt > Date.now()) {
-        return this._pnpGraphToken.token;
-      }
-      const tenantId = this.getTenantIdFromSession();
-      if (tenantId) {
-        const scope = [
-          `${base}/Application.Read.All`,
-          `${base}/AppRoleAssignment.ReadWrite.All`,
-          `${base}/Directory.Read.All`,
-        ].join(' ');
-        const deviceToken = await this.getGraphTokenViaDeviceCode(pnpAppId, tenantId, scope);
-        if (deviceToken) { return deviceToken; }
-      }
+    // 1. Preferred: the user's Graph client app through VS Code auth.
+    if (this._pnpAppId) {
+      const scopes = [
+        `VSCODE_CLIENT_ID:${this._pnpAppId}`,
+        `VSCODE_TENANT:${tenant ?? 'common'}`,
+        'offline_access',
+        `${base}/Application.ReadWrite.All`,
+        `${base}/AppRoleAssignment.ReadWrite.All`,
+        `${base}/DelegatedPermissionGrant.ReadWrite.All`,
+        `${base}/Directory.Read.All`,
+      ];
+      const token = await this.getGraphSessionToken(scopes, tenant);
+      if (token) { return token; }
     }
 
-    // 3. Try VS Code auth with /.default (last resort — works only if admin pre-consented).
-    const token = await this.acquireAccessToken([`${base}/.default`], false);
+    // 2. Fallback: /.default on the VS Code app — works only if admin pre-consented.
+    const token = await this.acquireAccessToken(
+      [`${base}/.default`, ...(tenant ? [`VSCODE_TENANT:${tenant}`] : [])], false
+    );
     if (token) { return token; }
 
     throw new Error(
-      'Unable to acquire a Microsoft Graph access token with sufficient permissions. ' +
-      'Run "az login" in a terminal, configure a PnP App ID with Application.Read.All, or ask your admin to pre-consent.'
+      'Unable to acquire a Microsoft Graph token with directory permissions. ' +
+      'Create an Entra app registration with redirect URI https://vscode.dev/redirect under ' +
+      '"Mobile and desktop applications", grant it the required delegated Graph permissions, ' +
+      'and set its client ID as the PnP App ID. An administrator may need to consent.'
     );
+  }
+
+  /**
+   * Acquires a Graph session, preferring silent auth, then interactive; if the
+   * resulting account is not in the expected tenant (guest scenarios, multiple
+   * signed-in accounts), re-prompts with the account picker.
+   */
+  private async getGraphSessionToken(scopes: string[], expectedTenant?: string): Promise<string | undefined> {
+    const tenantMatches = (session: vscode.AuthenticationSession | undefined): session is vscode.AuthenticationSession =>
+      !!session?.accessToken && (!expectedTenant || decodeTid(session.accessToken) === expectedTenant);
+
+    try {
+      const silent = await vscode.authentication.getSession('microsoft', scopes, { silent: true });
+      if (tenantMatches(silent)) { return silent.accessToken; }
+    } catch { /* fall through to interactive */ }
+
+    try {
+      const session = await vscode.authentication.getSession('microsoft', scopes, { createIfNone: true });
+      if (tenantMatches(session)) { return session.accessToken; }
+    } catch { /* fall through to account picker */ }
+
+    // Wrong account for the tenant, or auth failed — let the user pick another account.
+    try {
+      const session = await vscode.authentication.getSession('microsoft', scopes, {
+        createIfNone: true,
+        clearSessionPreference: true,
+      });
+      if (session?.accessToken) { return session.accessToken; }
+    } catch { /* surfaced by caller */ }
+    return undefined;
   }
 
   private getTenantIdFromSession(): string | undefined {
     // Try to extract from the current ARM session JWT (tid claim).
-    try {
-      const token = this._session?.accessToken;
-      if (token) {
-        const parts = token.split('.');
-        if (parts.length >= 2) {
-          const pad = parts[1].length % 4 === 0 ? '' : '='.repeat(4 - (parts[1].length % 4));
-          const decoded = Buffer.from(parts[1].replace(/-/g, '+').replace(/_/g, '/') + pad, 'base64').toString('utf8');
-          const tid = (JSON.parse(decoded) as Record<string, unknown>).tid as string | undefined;
-          if (tid) { return tid; }
-        }
-      }
-    } catch {}
+    const token = this._session?.accessToken;
+    const tid = token ? decodeTid(token) : undefined;
+    if (tid) { return tid; }
     // Fallback: ask the Azure CLI.
     try {
       const result = execFileSync('az', ['account', 'show', '--query', 'tenantId', '-o', 'tsv'],
         { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
       return result || undefined;
-    } catch {}
-    return undefined;
-  }
-
-  private async getGraphTokenViaDeviceCode(clientId: string, tenantId: string, scope: string): Promise<string | undefined> {
-    const loginBase = CLOUD_CONFIG[this.getCloudName()].activeDirectoryEndpoint.replace(/\/$/, '');
-    try {
-      // Start device code flow
-      const dcRes = await fetch(`${loginBase}/${tenantId}/oauth2/v2.0/devicecode`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({ client_id: clientId, scope }).toString(),
-      });
-      if (!dcRes.ok) { return undefined; }
-      const dc = await dcRes.json() as {
-        device_code: string; user_code: string; verification_uri: string;
-        expires_in: number; interval: number;
-      };
-
-      // Show the code and open the browser
-      await vscode.env.clipboard.writeText(dc.user_code);
-      const choice = await vscode.window.showInformationMessage(
-        `Authorize Graph access: go to ${dc.verification_uri} and enter code  ${dc.user_code}  (copied to clipboard).`,
-        { modal: true },
-        'Open Browser'
-      );
-      if (choice === 'Open Browser') {
-        await vscode.env.openExternal(vscode.Uri.parse(dc.verification_uri));
-      }
-
-      // Poll until the user completes auth or the code expires
-      const deadline = Date.now() + dc.expires_in * 1000;
-      const interval = (dc.interval ?? 5) * 1000;
-      while (Date.now() < deadline) {
-        await new Promise(r => setTimeout(r, interval));
-        const tokenRes = await fetch(`${loginBase}/${tenantId}/oauth2/v2.0/token`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: new URLSearchParams({
-            client_id: clientId,
-            grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
-            device_code: dc.device_code,
-          }).toString(),
-        });
-        const data = await tokenRes.json() as { access_token?: string; expires_in?: number; error?: string };
-        if (data.access_token) {
-          this._pnpGraphToken = { token: data.access_token, expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000 - 60_000 };
-          return data.access_token;
-        }
-        if (data.error && data.error !== 'authorization_pending' && data.error !== 'slow_down') { break; }
-      }
     } catch {}
     return undefined;
   }

@@ -391,10 +391,12 @@ describe('RunbookCommands Runtime Environment support', () => {
       },
     } as any;
 
+    const refreshedAccounts: string[] = [];
     const commands = new RunbookCommands(
       azure,
       workspace,
-      { appendLine: () => undefined } as any
+      { appendLine: () => undefined } as any,
+      { refreshRuntimeEnvironmentsManifest: async (accountName: string) => { refreshedAccounts.push(accountName); } }
     );
 
     await commands.changeRunbookRuntimeEnvironment({
@@ -417,5 +419,109 @@ describe('RunbookCommands Runtime Environment support', () => {
       'PowerShell72',
       'PS72-Modern',
     ]);
+    assert.deepEqual(refreshedAccounts, ['acct-1']);
+  });
+
+  it('sets a runbook runtime environment from the local manifest when Azure has none', async () => {
+    const manifestDir = path.join(tmpDir, 'aaccounts', 'acct-1', 'pipelines', 'jsons');
+    fs.mkdirSync(manifestDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(manifestDir, 'runtimeEnvironments.acct-1.json'),
+      JSON.stringify({
+        runtimeEnvironments: [
+          { name: 'PS72-Local', language: 'PowerShell', version: '7.2' },
+        ],
+      }),
+      'utf8'
+    );
+
+    _testState.ui.showQuickPick = [
+      { label: 'PS72-Local', value: 'PS72-Local', source: 'local', version: '7.2' },
+    ];
+
+    let updateCalled = false;
+    const azure = {
+      listRuntimeEnvironments: async () => [],
+      updateRunbookRuntimeEnvironment: async () => {
+        updateCalled = true;
+      },
+    } as any;
+
+    const refreshedAccounts: string[] = [];
+    const commands = new RunbookCommands(
+      azure,
+      workspace,
+      { appendLine: () => undefined } as any,
+      { refreshRuntimeEnvironmentsManifest: async (accountName: string) => { refreshedAccounts.push(accountName); } }
+    );
+
+    await commands.changeRunbookRuntimeEnvironment({
+      name: 'LocalManifestRunbook',
+      runbookType: 'PowerShell72',
+      state: 'Published',
+      accountName: 'acct-1',
+      resourceGroupName: 'rg-1',
+      subscriptionId: 'sub-1',
+      subscriptionName: 'Sub One',
+    });
+
+    assert.equal(updateCalled, false);
+    assert.deepEqual(workspace.getRunbookMeta('acct-1')['LocalManifestRunbook'], {
+      runbookType: 'PowerShell72',
+      runtimeEnvironment: 'PS72-Local',
+      runtimeEnvironmentVersion: '7.2',
+    });
+    assert.deepEqual(refreshedAccounts, ['acct-1']);
+  });
+
+  it('uses metadata to classify assigned-only local runtime environments', async () => {
+    workspace.setRunbookMeta('acct-1', 'AssignedOnlyRunbook', 'PowerShell', 'PS7.6', '7.6');
+    const manifestDir = path.join(tmpDir, 'aaccounts', 'acct-1', 'pipelines', 'jsons');
+    fs.mkdirSync(manifestDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(manifestDir, 'runtimeEnvironments.acct-1.json'),
+      JSON.stringify({
+        runtimeEnvironments: [],
+        assignedRuntimeEnvironments: [{ name: 'PS7.6' }],
+      }),
+      'utf8'
+    );
+
+    _testState.ui.showQuickPick = [
+      { label: 'PS7.6', value: 'PS7.6', source: 'local', version: '7.6' },
+    ];
+
+    const azure = {
+      listRuntimeEnvironments: async () => [],
+      updateRunbookRuntimeEnvironment: async () => {
+        throw new Error('should not update Azure for local-only runtime environment');
+      },
+    } as any;
+
+    const refreshedAccounts: string[] = [];
+    const commands = new RunbookCommands(
+      azure,
+      workspace,
+      { appendLine: () => undefined } as any,
+      { refreshRuntimeEnvironmentsManifest: async (accountName: string) => { refreshedAccounts.push(accountName); } }
+    );
+
+    await commands.changeRunbookRuntimeEnvironment({
+      name: 'AssignedOnlyRunbook',
+      runbookType: 'PowerShell',
+      state: 'Published',
+      accountName: 'acct-1',
+      resourceGroupName: 'rg-1',
+      subscriptionId: 'sub-1',
+      subscriptionName: 'Sub One',
+      runtimeEnvironment: 'PS7.6',
+    });
+
+    assert.deepEqual(workspace.getRunbookMeta('acct-1')['AssignedOnlyRunbook'], {
+      runbookType: 'PowerShell',
+      runtimeEnvironment: 'PS7.6',
+      runtimeEnvironmentVersion: '7.6',
+    });
+    assert.deepEqual(refreshedAccounts, ['acct-1']);
   });
 });

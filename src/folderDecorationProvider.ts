@@ -20,13 +20,28 @@ const RUNTIME_DECORATIONS: Record<string, { badge: string; tooltip: string }> = 
   'GraphicalPowerShellWorkflow': { badge: 'GW', tooltip: 'Graphical PowerShell Workflow' },
 };
 
-function runtimeDecoration(runbookType: string, runtimeEnvironment?: string): vscode.FileDecoration | undefined {
+/**
+ * Two-character badge for an Execution-Environment-linked runbook, derived from
+ * the environment's runtime version ("7.4" → "74"). Falls back to digits in the
+ * environment name (covers metadata written before versions were stored, e.g.
+ * "PowerShell-7.4"), then to a generic "E" when no version can be derived.
+ */
+function environmentVersionBadge(runtimeEnvironment: string, runtimeEnvironmentVersion?: string): string {
+  const digits = (runtimeEnvironmentVersion ?? runtimeEnvironment).replace(/\D/g, '');
+  return digits ? digits.slice(0, 2) : 'E';
+}
+
+function runtimeDecoration(
+  runbookType: string,
+  runtimeEnvironment?: string,
+  runtimeEnvironmentVersion?: string
+): vscode.FileDecoration | undefined {
   const meta = RUNTIME_DECORATIONS[runbookType];
   if (!meta) { return undefined; }
   if (runtimeEnvironment) {
     return {
-      badge: 'E',
-      tooltip: `Execution Environment linked · ${runtimeEnvironment} · ${meta.tooltip}`,
+      badge: environmentVersionBadge(runtimeEnvironment, runtimeEnvironmentVersion),
+      tooltip: `Execution Environment linked · ${runtimeEnvironment}${runtimeEnvironmentVersion ? ` (${runtimeEnvironmentVersion})` : ''} · ${meta.tooltip}`,
       color: new vscode.ThemeColor('charts.green'),
     };
   }
@@ -39,7 +54,8 @@ function runtimeDecoration(runbookType: string, runtimeEnvironment?: string): vs
 /**
  * Badges .ps1 and .py runbook files in the VS Code explorer.
  * Classic runbooks show the runtime version badge (e.g. "72" or "P3"),
- * while Execution-Environment-linked runbooks show a strong green "E" badge.
+ * while Execution-Environment-linked runbooks show a green badge with the
+ * environment's version (e.g. "74"), or "E" when the version is unknown.
  * The Workspace tree is the authoritative place for the full environment name.
  */
 export class RunbookRuntimeDecorationProvider implements vscode.FileDecorationProvider {
@@ -73,7 +89,9 @@ export class RunbookRuntimeDecorationProvider implements vscode.FileDecorationPr
 
     const meta = this.workspace.getRunbookMeta(accountName);
     const runbookMeta = meta[runbookName];
-    return runbookMeta ? runtimeDecoration(runbookMeta.runbookType, runbookMeta.runtimeEnvironment) : undefined;
+    return runbookMeta
+      ? runtimeDecoration(runbookMeta.runbookType, runbookMeta.runtimeEnvironment, runbookMeta.runtimeEnvironmentVersion)
+      : undefined;
   }
 }
 

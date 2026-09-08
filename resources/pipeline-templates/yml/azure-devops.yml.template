@@ -29,8 +29,22 @@ variables:
 #    → New service connection → Azure Resource Manager → Workload Identity
 #      Federation (automatic). Name it and replace YOUR_SERVICE_CONNECTION
 #      below with that name.
+#
+# 3. (Optional) To deploy Automation Assets (variables/credentials/connections/certificates),
+#    upload your local.settings.json as a Secure File named exactly: automation-local-settings.json
+#      Pipelines → Library → Secure files → + Secure file
+#    Grant this pipeline permission to use it when prompted on first run. If no secure file is
+#    uploaded, DownloadSecureFile below fails softly (continueOnError) and the assets step falls
+#    back to ./local.settings.json (skipping gracefully if that doesn't exist either).
 
 steps:
+  - task: DownloadSecureFile@1
+    name: localSettings
+    displayName: 'Download local.settings.json (optional)'
+    continueOnError: true
+    inputs:
+      secureFile: 'automation-local-settings.json'
+
   - task: AzureCLI@2
     displayName: Deploy {{DEPLOY_SCOPE_LABEL}}
     inputs:

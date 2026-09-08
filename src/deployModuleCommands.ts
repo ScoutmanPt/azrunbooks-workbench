@@ -7,9 +7,15 @@ import * as vscode from 'vscode';
 import type { AuthManager } from './authManager';
 import type { AzureService } from './azureService';
 import type { WorkspaceManager } from './workspaceManager';
+import type { CiCdGenerator } from './cicdGenerator';
 
 const BLOB_API_VERSION = '2021-08-06';
 const STAGING_CONTAINER = 'arw-modules';
+
+interface DeployModuleHint {
+  moduleName?: string;
+  runtimeEnvironment?: string;
+}
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
@@ -18,7 +24,8 @@ export async function executeDeployModuleToAzure(
   auth: AuthManager,
   azure: AzureService,
   workspace: WorkspaceManager,
-  outputChannel: vscode.OutputChannel
+  outputChannel: vscode.OutputChannel,
+  cicd?: CiCdGenerator
 ): Promise<void> {
   // 1. Resolve which local module to deploy
   const localModule = await resolveLocalModule(item, workspace);
@@ -29,7 +36,10 @@ export async function executeDeployModuleToAzure(
   if (!account) { return; }
 
   // 3. Pick runtime environment (or classic PowerShell modules)
-  const runtimeEnv = await pickRuntimeEnvironment(azure, account.subscriptionId, account.resourceGroup, account.accountName, outputChannel);
+  const hintedRuntimeEnv = deployModuleHint(item)?.runtimeEnvironment;
+  const runtimeEnv = hintedRuntimeEnv !== undefined
+    ? hintedRuntimeEnv
+    : await pickRuntimeEnvironment(azure, account.subscriptionId, account.resourceGroup, account.accountName, outputChannel);
   if (runtimeEnv === undefined) { return; }   // user cancelled
 
   // 4. Check if the module is available on PowerShell Gallery
@@ -167,6 +177,9 @@ export async function executeDeployModuleToAzure(
     const dest = runtimeEnv ? `runtime environment "${runtimeEnv}"` : `"${account.accountName}"`;
     void vscode.window.showInformationMessage(`Module "${localModule.name}" successfully imported into ${dest}.`);
     outputChannel.appendLine(`[deploy-module] "${localModule.name}" (${localModule.version}) deployed to ${dest} — done.`);
+    // Importing into a runtime environment changes its live package set, which the
+    // exported manifest snapshots — refresh it so that snapshot doesn't go stale.
+    if (runtimeEnv) { await cicd?.refreshRuntimeEnvironmentsManifest(account.accountName); }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     outputChannel.appendLine(`[deploy-module] Import failed: ${msg}`);
@@ -187,7 +200,7 @@ async function resolveLocalModule(
 
   // Pre-selected hint from the Assets panel webview
   if (item && typeof item === 'object' && 'moduleName' in item && typeof (item as { moduleName: unknown }).moduleName === 'string') {
-    const moduleName = (item as { moduleName: string }).moduleName;
+    const moduleName = (item as DeployModuleHint).moduleName!;
     const moduleRoot = path.join(localModulesDir, moduleName);
     const version = latestVersion(moduleRoot);
     if (version) {
@@ -233,6 +246,18 @@ async function resolveLocalModule(
     { title: 'Deploy Module to Azure Automation', placeHolder: 'Select the local module to deploy', ignoreFocusOut: true }
   );
   return picked?.module;
+}
+
+function deployModuleHint(item: unknown): DeployModuleHint | undefined {
+  if (!item || typeof item !== 'object') { return undefined; }
+  const hint: DeployModuleHint = {};
+  if ('moduleName' in item && typeof (item as { moduleName: unknown }).moduleName === 'string') {
+    hint.moduleName = (item as { moduleName: string }).moduleName;
+  }
+  if ('runtimeEnvironment' in item && typeof (item as { runtimeEnvironment: unknown }).runtimeEnvironment === 'string') {
+    hint.runtimeEnvironment = (item as { runtimeEnvironment: string }).runtimeEnvironment;
+  }
+  return Object.keys(hint).length > 0 ? hint : undefined;
 }
 
 function latestVersion(moduleRoot: string): string | undefined {

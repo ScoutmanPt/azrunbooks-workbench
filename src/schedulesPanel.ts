@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { randomUUID } from 'crypto';
 import type { AzureAutomationAccount, AutomationSchedule, JobScheduleLink, AzureService } from './azureService';
+import type { CiCdGenerator } from './cicdGenerator';
 
 interface SchedulesPanelMessage {
   type?: 'refresh' | 'selectSchedule' | 'deleteSchedule' | 'showAddForm' | 'cancelAddForm'
@@ -47,7 +48,8 @@ export class SchedulesPanel implements vscode.Disposable {
   constructor(
     private readonly extensionUri: vscode.Uri,
     private readonly azure: AzureService,
-    private readonly outputChannel: vscode.OutputChannel
+    private readonly outputChannel: vscode.OutputChannel,
+    private readonly cicd?: CiCdGenerator
   ) {}
 
   async openForAccount(account: AzureAutomationAccount): Promise<void> {
@@ -222,6 +224,7 @@ export class SchedulesPanel implements vscode.Disposable {
       this.state.showAddForm = false;
       this.state.addFormLoading = false;
       this.state.addFormError = undefined;
+      await this.cicd?.refreshSchedulesManifest(account.name);
       await this.refresh();
     } catch (error) {
       this.state.addFormLoading = false;
@@ -243,6 +246,7 @@ export class SchedulesPanel implements vscode.Disposable {
       await this.azure.deleteSchedule(account.subscriptionId, account.resourceGroupName, account.name, name);
       this.outputChannel.appendLine(`[schedules] Deleted schedule "${name}" from ${account.name}`);
       if (this.state.selectedScheduleName === name) { this.state.selectedScheduleName = undefined; }
+      await this.cicd?.refreshSchedulesManifest(account.name);
       await this.refresh();
     } catch (error) {
       this.outputChannel.appendLine(`[schedules] Failed to delete schedule "${name}": ${errMsg(error)}`);
@@ -264,6 +268,7 @@ export class SchedulesPanel implements vscode.Disposable {
       await this.azure.deleteJobSchedule(account.subscriptionId, account.resourceGroupName, account.name, jobScheduleId);
       this.outputChannel.appendLine(`[schedules] Unlinked ${label}`);
       this.state.jobScheduleLinks = this.state.jobScheduleLinks.filter(l => l.jobScheduleId !== jobScheduleId);
+      await this.cicd?.refreshSchedulesManifest(account.name);
       this.render();
     } catch (error) {
       void vscode.window.showErrorMessage(`Failed to unlink: ${errMsg(error)}`);

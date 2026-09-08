@@ -10,6 +10,15 @@ describe('AppPermissionsPanel', () => {
     const grantCalls: Array<{ principalId: string; resourceId: string; appRoleId: string }> = [];
 
     const azure = {
+      getSubscriptionTenantId: async () => 'tenant-1',
+      setGraphTenantId: () => undefined,
+      graphListFederatedCredentials: async () => [],
+      listRoleAssignmentsForPrincipal: async () => [{
+        id: '/subscriptions/sub-1/providers/Microsoft.Authorization/roleAssignments/ra-1',
+        roleDefinitionId: '/subscriptions/sub-1/providers/Microsoft.Authorization/roleDefinitions/b24988ac-6180-42a0-ab88-20f7382dd24c',
+        roleName: 'Contributor',
+        scope: '/subscriptions/sub-1/resourceGroups/rg_runbooks',
+      }],
       getAutomationAccountIdentity: async () => ({
         principalId: 'sp-object-id-123',
         tenantId: 'tenant-1',
@@ -84,8 +93,9 @@ describe('AppPermissionsPanel', () => {
     const panel = new AppPermissionsPanel(
       vscode.Uri.file('/tmp'),
       azure,
-      {} as any,
-      { appendLine: () => undefined } as any
+      { setPnpAppId: () => undefined } as any,
+      { appendLine: () => undefined } as any,
+      { getGraphAppId: () => 'pnp-app-1', setGraphAppId: () => undefined } as any
     );
 
     await panel.openForAccount({
@@ -119,6 +129,14 @@ describe('AppPermissionsPanel', () => {
     assert.ok(webviewPanel?.webview.html.includes('Microsoft Graph'));
     assert.ok(webviewPanel?.webview.html.includes('Sites.Read.All'));
     assert.ok(webviewPanel?.webview.html.includes('User.Read'));
+    // Managed identities have no app registration — the section explains instead of offering add/delete
+    assert.ok(webviewPanel?.webview.html.includes('Federated credentials are configured on an app registration.'));
+    assert.ok(!webviewPanel?.webview.html.includes('id="btn-add-fedcred"'));
+    // RBAC role assignments apply to managed identities too — Contributor is a privileged role
+    assert.ok(webviewPanel?.webview.html.includes('Azure role assignments (1)'));
+    assert.ok(webviewPanel?.webview.html.includes('Contributor'));
+    assert.ok(webviewPanel?.webview.html.includes('Resource group: rg_runbooks'));
+    assert.ok(webviewPanel?.webview.html.includes('Privileged'));
 
     await webviewPanel?.webview.__fireMessage({ type: 'showAddPanel' });
     assert.ok(webviewPanel?.webview.html.includes('Managed identities do not support delegated permissions.'));

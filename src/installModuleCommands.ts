@@ -2,12 +2,42 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import type { LocalRunner } from './localRunner';
+import type { CiCdGenerator } from './cicdGenerator';
+
+/** Rebundles pipeline module manifests after an install/uninstall; never fails the calling UX. */
+export async function refreshPipelineModuleBundles(cicd: CiCdGenerator | undefined, outputChannel: vscode.OutputChannel): Promise<void> {
+  try {
+    await cicd?.refreshLocalModuleBundles();
+  } catch (err) {
+    outputChannel.appendLine(`[local-modules] pipeline modules manifest refresh failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/**
+ * After an explicit local uninstall, drops the module's entry from every
+ * linked account's modules.<account>.json (gallery-referenced entries
+ * included) before re-bundling what's left in the local cache. Never fails
+ * the calling UX.
+ */
+export async function removeModuleFromPipelineManifests(
+  cicd: CiCdGenerator | undefined,
+  outputChannel: vscode.OutputChannel,
+  moduleName: string
+): Promise<void> {
+  try {
+    await cicd?.removeModuleFromManifests(moduleName);
+    await cicd?.refreshLocalModuleBundles();
+  } catch (err) {
+    outputChannel.appendLine(`[local-modules] pipeline modules manifest cleanup failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
 
 export async function executeInstallModuleForLocalDebug(
   item: unknown,
   runner: LocalRunner,
   outputChannel: vscode.OutputChannel,
-  forceSource?: 'gallery' | 'local'
+  forceSource?: 'gallery' | 'local',
+  cicd?: CiCdGenerator
 ): Promise<void> {
   let sourceValue: 'gallery' | 'local';
 
@@ -30,7 +60,7 @@ export async function executeInstallModuleForLocalDebug(
   }
 
   if (sourceValue === 'local') {
-    await executeImportLocalModule(runner, outputChannel);
+    await executeImportLocalModule(runner, outputChannel, cicd);
     return;
   }
 
@@ -217,6 +247,7 @@ export async function executeInstallModuleForLocalDebug(
       }
     );
     void vscode.window.showInformationMessage(`Downloaded ${label} — done.`);
+    await refreshPipelineModuleBundles(cicd, outputChannel);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     void vscode.window.showErrorMessage(`Failed to download ${label}: ${msg}`);
@@ -240,7 +271,8 @@ function inferPowerShellModuleName(item: unknown): string {
 
 async function executeImportLocalModule(
   runner: LocalRunner,
-  outputChannel: vscode.OutputChannel
+  outputChannel: vscode.OutputChannel,
+  cicd?: CiCdGenerator
 ): Promise<void> {
   const uris = await vscode.window.showOpenDialog({
     title: 'Select a PowerShell module file or folder',
@@ -300,6 +332,7 @@ async function executeImportLocalModule(
     void vscode.window.showInformationMessage(
       `Imported "${finalName}" (${finalVersion}) into .settings/cache/modules.`
     );
+    await refreshPipelineModuleBundles(cicd, outputChannel);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     outputChannel.appendLine(`[local-modules] Import of local module "${finalName}" failed: ${msg}`);

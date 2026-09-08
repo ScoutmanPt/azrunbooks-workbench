@@ -1,12 +1,15 @@
 <#
 .SYNOPSIS
   Orchestrates a full Azure Automation Account deployment.
-  Calls infrastructure, modules, runbooks, assets, and schedules scripts in sequence.
+  Calls infrastructure, runtime environment validation, modules, runbooks, assets,
+  and schedules scripts in sequence.
 
   Works both in CI/CD pipelines and locally. When run locally, pass -Login to
   authenticate interactively before deploying.
 
 .PARAMETER AccountName       Name of the Automation Account.
+.PARAMETER SourceAccountName Local/source account name used for manifests and metadata.
+                             Defaults to AccountName, or the AccountPath folder name.
 .PARAMETER ResourceGroup     Resource group containing the account.
 .PARAMETER SubscriptionId    Azure subscription ID.
 .PARAMETER PipelineRoot      Root folder containing biceps/, jsons/, scripts/.
@@ -21,6 +24,13 @@
                              Optional — auto-created and deleted when local modules exist.
                              Provide this to use a specific pre-existing account instead.
 .PARAMETER StagingContainer  Blob container for staging (default: automation-modules).
+.PARAMETER AssetScope        Which assets to deploy when assets are enabled: All or Certificates.
+.PARAMETER SkipInfrastructure Skip Automation Account infrastructure provisioning.
+.PARAMETER SkipRuntimeEnvironments Skip Runtime Environment deployment and validation.
+.PARAMETER SkipModules       Skip module deployment.
+.PARAMETER SkipRunbooks      Skip runbook deployment.
+.PARAMETER SkipAssets        Skip asset deployment.
+.PARAMETER SkipSchedules     Skip schedule deployment.
 .PARAMETER Login             Trigger an interactive az login before deploying.
                              Useful for local runs. Not needed in CI/CD (OIDC handles auth).
 
@@ -37,6 +47,7 @@ param(
   [Parameter(Mandatory)] [string] $AccountName,
   [Parameter(Mandatory)] [string] $ResourceGroup,
   [Parameter(Mandatory)] [string] $SubscriptionId,
+  [string] $SourceAccountName     = '',
   [string] $PipelineRoot           = '',
   [string] $AccountPath            = '',
   [string] $LocalSettingsPath      = './local.settings.json',
@@ -44,6 +55,13 @@ param(
   [string] $Sku                    = 'Basic',
   [string] $StagingStorageAccount  = '',
   [string] $StagingContainer       = 'automation-modules',
+  [ValidateSet('All', 'Certificates')] [string] $AssetScope = 'All',
+  [switch] $SkipInfrastructure,
+  [switch] $SkipRuntimeEnvironments,
+  [switch] $SkipModules,
+  [switch] $SkipRunbooks,
+  [switch] $SkipAssets,
+  [switch] $SkipSchedules,
   [switch] $Login
 )
 
@@ -60,12 +78,17 @@ if (-not $PipelineRoot) {
 if (-not $AccountPath) {
   $AccountPath = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 }
+if (-not $SourceAccountName) {
+  $SourceAccountName = Split-Path -Leaf $AccountPath
+}
+$RootPath = (Resolve-Path (Join-Path $PSScriptRoot '../../../..')).Path
 
 $scriptsDir = Join-Path $PipelineRoot 'scripts'
 
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host "  Azure Automation Account Deployment"   -ForegroundColor Cyan
 Write-Host "  Account  : $AccountName"
+Write-Host "  Source   : $SourceAccountName"
 Write-Host "  Group    : $ResourceGroup"
 Write-Host "  Scripts  : $scriptsDir"
 Write-Host "  Runbooks : $AccountPath"
@@ -94,6 +117,7 @@ function Invoke-Step {
 }
 
 # ── Deployment ────────────────────────────────────────────────────────────────
+if (-not $SkipInfrastructure) {
 Invoke-Step 'Infrastructure (Bicep)' {
   $infraArgs = @{
     AccountName    = $AccountName
@@ -105,13 +129,38 @@ Invoke-Step 'Infrastructure (Bicep)' {
   if ($Location) { $infraArgs.Location = $Location }
   & (Join-Path $scriptsDir 'deploy-infrastructure.ps1') @infraArgs
 }
+}
 
+if (-not $SkipRuntimeEnvironments) {
+Invoke-Step 'Runtime Environments' {
+  & (Join-Path $scriptsDir 'deploy-runtime-environments.ps1') `
+    -AccountName    $AccountName `
+    -ResourceGroup  $ResourceGroup `
+    -SubscriptionId $SubscriptionId `
+    -PipelineRoot   $PipelineRoot `
+    -ManifestAccountName $SourceAccountName
+}
+
+Invoke-Step 'Validate Runtime Environment Assignments' {
+  & (Join-Path $scriptsDir 'validate-runtime-environments.ps1') `
+    -AccountName    $AccountName `
+    -ResourceGroup  $ResourceGroup `
+    -SubscriptionId $SubscriptionId `
+    -AccountPath    $AccountPath `
+    -RootPath       $RootPath `
+    -MetadataAccountName $SourceAccountName `
+    -ManifestAccountName $SourceAccountName
+}
+}
+
+if (-not $SkipModules) {
 Invoke-Step 'Modules' {
   $modArgs = @{
     AccountName    = $AccountName
     ResourceGroup  = $ResourceGroup
     SubscriptionId = $SubscriptionId
     PipelineRoot   = $PipelineRoot
+    ManifestAccountName = $SourceAccountName
   }
   if ($StagingStorageAccount) {
     $modArgs.StagingStorageAccount = $StagingStorageAccount
@@ -119,30 +168,40 @@ Invoke-Step 'Modules' {
   }
   & (Join-Path $scriptsDir 'deploy-modules.ps1') @modArgs
 }
+}
 
+if (-not $SkipRunbooks) {
 Invoke-Step 'Runbooks' {
   & (Join-Path $scriptsDir 'deploy-runbooks.ps1') `
     -AccountName    $AccountName `
     -ResourceGroup  $ResourceGroup `
     -SubscriptionId $SubscriptionId `
-    -AccountPath    $AccountPath
+    -AccountPath    $AccountPath `
+    -RootPath       $RootPath `
+    -MetadataAccountName $SourceAccountName
+}
 }
 
-Invoke-Step 'Assets' {
+if (-not $SkipAssets) {
+Invoke-Step $(if ($AssetScope -eq 'Certificates') { 'Certificates' } else { 'Assets' }) {
   & (Join-Path $scriptsDir 'deploy-assets.ps1') `
     -AccountName        $AccountName `
     -ResourceGroup      $ResourceGroup `
     -SubscriptionId     $SubscriptionId `
     -LocalSettingsPath  $LocalSettingsPath `
-    -PipelineRoot       $PipelineRoot
+    -AssetScope         $AssetScope `
+    -SettingsAccountName $SourceAccountName
+}
 }
 
+if (-not $SkipSchedules) {
 Invoke-Step 'Schedules' {
   & (Join-Path $scriptsDir 'deploy-schedules.ps1') `
     -AccountName    $AccountName `
     -ResourceGroup  $ResourceGroup `
     -SubscriptionId $SubscriptionId `
     -PipelineRoot   $PipelineRoot
+}
 }
 
 Write-Host ""

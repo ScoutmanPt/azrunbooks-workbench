@@ -2,7 +2,13 @@ import * as vscode from 'vscode';
 import * as cp from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
-import { WorkspaceManager } from './workspaceManager';
+import { MODULE_SOURCE_MARKER, WorkspaceManager, type ModuleSourceMarker } from './workspaceManager';
+
+function writeModuleSourceMarker(versionDir: string, marker: ModuleSourceMarker): void {
+  try {
+    fs.writeFileSync(path.join(versionDir, MODULE_SOURCE_MARKER), JSON.stringify(marker, null, 2), 'utf8');
+  } catch { /* provenance is best-effort — never fail an install over it */ }
+}
 import type { RunbookSummary } from './azureService';
 import type { RunbookSessionsViewProvider } from './runbookSessionsViewProvider';
 
@@ -118,6 +124,7 @@ export class LocalRunner {
       const rootModuleLine = psm1Exists ? `\n    RootModule = '${moduleName}.psm1'` : '';
       fs.writeFileSync(psd1Path, `@{\n    ModuleVersion = '${version}'${rootModuleLine}\n}\n`, 'utf8');
     }
+    writeModuleSourceMarker(targetDir, { source: 'local', name: moduleName, version });
   }
 
   /**
@@ -186,6 +193,7 @@ export class LocalRunner {
       fs.mkdirSync(targetDir, { recursive: true });
       await unzipArchive(archivePath, targetDir);
       removeNuGetMetadata(targetDir);
+      writeModuleSourceMarker(targetDir, { source: 'gallery', name: moduleName, version, uri: packageUrl });
       this.outputChannel.appendLine(`[local-modules] Downloaded "${moduleName}" (${version}) — done.`);
     } catch (err) {
       this.outputChannel.appendLine(`[local-modules] Failed to download "${moduleName}" (${version}): ${err instanceof Error ? err.message : String(err)}`);

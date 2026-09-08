@@ -1,7 +1,8 @@
 import type { AzureAutomationAccount, AzureService } from './azureService';
 import type { VariableItem, VariableFormData, TabState, VariableType } from './assetsShared';
-import { esc, csvEsc, errMsg, renderTabToolbar } from './assetsShared';
+import { esc, csvEsc, errMsg, isAzureResourceNotFoundError, renderCreateTargetField, renderTabToolbar } from './assetsShared';
 import { serializeVariableValueForAzure, normalizeAutomationVariableValue } from './assetHelpers';
+import type { LocalSettings } from './workspaceManager';
 
 const VARIABLE_TYPES: VariableType[] = ['String', 'Integer', 'Boolean', 'DateTime'];
 
@@ -9,12 +10,29 @@ const VARIABLE_TYPES: VariableType[] = ['String', 'Integer', 'Boolean', 'DateTim
 
 export async function loadVariables(
   azure: AzureService,
-  account: AzureAutomationAccount
+  account: AzureAutomationAccount,
+  localSettings?: LocalSettings
 ): Promise<TabState<VariableItem>> {
+  const localItems = Object.entries(localSettings?.Assets.Variables ?? {}).map(([name, value]) => ({
+    name,
+    value,
+    isEncrypted: false,
+    source: 'local' as const,
+    inLocal: true,
+    inAzure: false,
+  }));
   try {
-    const items = await azure.listVariables(account.subscriptionId, account.resourceGroupName, account.name);
-    return { items, loading: false };
+    const azureItems = await azure.listVariables(account.subscriptionId, account.resourceGroupName, account.name);
+    const localNames = new Set(localItems.map(item => item.name.toLowerCase()));
+    const merged = new Map<string, VariableItem>();
+    for (const item of localItems) { merged.set(item.name.toLowerCase(), item); }
+    for (const item of azureItems) {
+      const inLocal = localNames.has(item.name.toLowerCase());
+      merged.set(item.name.toLowerCase(), { ...item, source: inLocal ? 'both' : 'azure', inLocal, inAzure: true });
+    }
+    return { items: [...merged.values()].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })), loading: false };
   } catch (e) {
+    if (localItems.length > 0 || isAzureResourceNotFoundError(e)) { return { items: localItems, loading: false }; }
     return { items: [], loading: false, error: errMsg(e) };
   }
 }
@@ -69,17 +87,25 @@ export function renderVariablesPane(tabState: TabState<VariableItem>): string {
       <span class="cell">Name</span>
       <span class="cell">Value</span>
       <span class="cell">Encrypted</span>
+      <span class="cell">Source</span>
       <span class="cell">Description</span>
     </div>`;
 
   const rows = tabState.items.map(v => {
-    const search = [v.name, v.isEncrypted ? 'encrypted' : (v.value ?? ''), v.description ?? ''].join(' ').toLowerCase();
+    const source = v.source ?? (v.inLocal && v.inAzure ? 'both' : v.inLocal ? 'local' : 'azure');
+    const sourceBadge = source === 'local'
+      ? '<span class="cell-tag mod-local">Local only</span>'
+      : source === 'both'
+        ? '<span class="cell-tag mod-both">Local + Azure</span>'
+        : '<span class="cell-tag mod-azure">Azure</span>';
+    const search = [v.name, v.isEncrypted ? 'encrypted' : (v.value ?? ''), v.description ?? '', source].join(' ').toLowerCase();
     return `
       <div class="grid-row cols-vars" data-tab="variables" data-name="${esc(v.name)}" data-search="${esc(search)}">
         <span class="cb-col"><input type="checkbox" class="row-cb" value="${esc(v.name)}" /></span>
         <span class="cell cell-name">${esc(v.name)}</span>
         <span class="cell ${v.isEncrypted ? 'cell-masked' : ''}">${v.isEncrypted ? '••••••••' : esc(v.value ?? '')}</span>
         <span class="cell">${v.isEncrypted ? '<span class="cell-tag">Yes</span>' : ''}</span>
+        <span class="cell">${sourceBadge}</span>
         <span class="cell cell-muted">${esc(v.description ?? '')}</span>
       </div>`;
   }).join('');
@@ -95,6 +121,7 @@ export function renderVariablesFormBody(prefill: Record<string, unknown>, isEdit
   const type      = isEdit ? (String(prefill['type'] ?? 'String') as VariableType) : 'String';
   const encrypted = isEdit ? prefill['isEncrypted'] === true : false;
   const desc      = isEdit ? esc(String(prefill['description'] ?? '')) : '';
+  const target    = String(prefill['target'] ?? 'auto');
 
   const typeOptions = VARIABLE_TYPES.map(t =>
     `<option value="${t}"${t === type ? ' selected' : ''}>${t}</option>`
@@ -123,7 +150,8 @@ export function renderVariablesFormBody(prefill: Record<string, unknown>, isEdit
     <div class="form-field">
       <label class="form-label">Description</label>
       <input class="form-input" id="f-description" type="text" value="${desc}" placeholder="Optional description" />
-    </div>`;
+    </div>
+    ${isEdit ? '' : renderCreateTargetField(target)}`;
 }
 
 export function renderVariablesSubmitButton(isEdit: boolean): string {
@@ -139,6 +167,7 @@ export const VARIABLES_FORM_SCRIPT = `
       value:       document.getElementById('f-value')?.value     || '',
       isEncrypted: document.getElementById('f-encrypted')?.checked || false,
       description: document.getElementById('f-description')?.value || '',
+      target:      document.getElementById('f-target')?.value      || 'auto',
     }});
   });`;
 

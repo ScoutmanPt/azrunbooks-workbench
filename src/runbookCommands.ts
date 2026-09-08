@@ -1,7 +1,10 @@
 import * as vscode from 'vscode';
 import * as crypto from 'crypto';
-import type { AzureService, AzureAutomationAccount, RunbookSummary } from './azureService';
+import * as fs from 'fs';
+import * as path from 'path';
+import type { AzureService, AzureAutomationAccount, RunbookSummary, RuntimeEnvironmentSummary } from './azureService';
 import type { WorkspaceManager } from './workspaceManager';
+import type { CiCdGenerator } from './cicdGenerator';
 
 export interface CreateRunbookPrefill {
   name?: string;
@@ -22,6 +25,20 @@ interface RuntimeEnvironmentChoice {
   description?: string;
   detail?: string;
   language?: string;
+  version?: string;
+  source?: RuntimeEnvironmentSource;
+}
+
+type RuntimeEnvironmentSource = 'azure' | 'local' | 'both';
+
+type RuntimeEnvironmentCandidate = RuntimeEnvironmentSummary & {
+  source: RuntimeEnvironmentSource;
+};
+
+interface RuntimeEnvironmentSelection {
+  name: string;
+  version?: string;
+  source?: RuntimeEnvironmentSource;
 }
 
 function parseVersionParts(version?: string): number[] {
@@ -107,6 +124,126 @@ function normalizeRunbookTypeForRuntimeEnvironment(runbookType: string): string 
   return runbookType;
 }
 
+function inferRuntimeFromName(name: string): Pick<RuntimeEnvironmentSummary, 'language' | 'version'> {
+  const match = /^(PowerShell|Python)-(.+)$/i.exec(name.trim());
+  if (!match) { return {}; }
+  return {
+    language: match[1].toLowerCase() === 'powershell' ? 'PowerShell' : 'Python',
+    version: match[2],
+  };
+}
+
+function localRuntimeMetadata(rootPath: string, accountName: string): Map<string, Pick<RuntimeEnvironmentSummary, 'language' | 'version'>> {
+  const settingsPath = path.join(rootPath, '.settings', 'aaccounts.json');
+  if (!fs.existsSync(settingsPath)) { return new Map(); }
+
+  try {
+    const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as Array<{
+      accountName?: string;
+      runbooks?: Record<string, string | { runbookType?: string; runtimeEnvironment?: string; runtimeEnvironmentVersion?: string }>;
+    }>;
+    const account = settings.find(item => item.accountName === accountName);
+    const details = new Map<string, Pick<RuntimeEnvironmentSummary, 'language' | 'version'>>();
+    for (const meta of Object.values(account?.runbooks ?? {})) {
+      if (typeof meta === 'string' || !meta.runtimeEnvironment) { continue; }
+      const language = meta.runbookType?.toLowerCase().startsWith('python') ? 'Python' : 'PowerShell';
+      details.set(meta.runtimeEnvironment.toLowerCase(), {
+        language,
+        ...(meta.runtimeEnvironmentVersion ? { version: meta.runtimeEnvironmentVersion } : {}),
+      });
+    }
+    return details;
+  } catch {
+    return new Map();
+  }
+}
+
+function localRuntimeEnvironments(accountName: string, outputChannel: vscode.OutputChannel): RuntimeEnvironmentSummary[] {
+  const rootPath = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  if (!rootPath) { return []; }
+
+  const manifestPath = path.join(rootPath, 'aaccounts', accountName, 'pipelines', 'jsons', `runtimeEnvironments.${accountName}.json`);
+  if (!fs.existsSync(manifestPath)) { return []; }
+
+  try {
+    const metadata = localRuntimeMetadata(rootPath, accountName);
+    const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+      runtimeEnvironments?: Array<Partial<RuntimeEnvironmentSummary> & { name?: string }>;
+      assignedRuntimeEnvironments?: Array<{ name?: string }>;
+    };
+
+    const environments = (parsed.runtimeEnvironments ?? [])
+      .filter((item): item is RuntimeEnvironmentSummary => typeof item.name === 'string' && item.name.trim().length > 0)
+      .map(item => ({ ...inferRuntimeFromName(item.name), ...metadata.get(item.name.toLowerCase()), ...item }));
+
+    const known = new Set(environments.map(item => item.name.toLowerCase()));
+    const assigned = (parsed.assignedRuntimeEnvironments ?? [])
+      .filter((item): item is { name: string } => typeof item.name === 'string' && item.name.trim().length > 0)
+      .filter(item => !known.has(item.name.toLowerCase()))
+      .map(item => ({
+        name: item.name,
+        ...inferRuntimeFromName(item.name),
+        ...metadata.get(item.name.toLowerCase()),
+      } as RuntimeEnvironmentSummary));
+
+    return [...environments, ...assigned];
+  } catch (err) {
+    outputChannel.appendLine(`[runtime-environment-local-manifest-error] ${accountName}: ${errMessage(err)}`);
+    return [];
+  }
+}
+
+async function mergedRuntimeEnvironments(
+  azure: AzureService,
+  subscriptionId: string,
+  resourceGroup: string,
+  accountName: string,
+  outputChannel: vscode.OutputChannel
+): Promise<RuntimeEnvironmentCandidate[]> {
+  const merged = new Map<string, RuntimeEnvironmentCandidate>();
+
+  for (const item of localRuntimeEnvironments(accountName, outputChannel)) {
+    merged.set(item.name.toLowerCase(), { ...item, source: 'local' });
+  }
+
+  try {
+    for (const item of await azure.listRuntimeEnvironments(subscriptionId, resourceGroup, accountName)) {
+      const key = item.name.toLowerCase();
+      const existing = merged.get(key);
+      merged.set(key, {
+        ...existing,
+        ...item,
+        source: existing ? 'both' : 'azure',
+      });
+    }
+  } catch (err) {
+    outputChannel.appendLine(`[runtime-environment-azure-list-error] ${accountName}: ${errMessage(err)}`);
+  }
+
+  return Array.from(merged.values()).sort((left, right) => left.name.localeCompare(right.name));
+}
+
+function runtimeEnvironmentChoice(item: RuntimeEnvironmentCandidate): RuntimeEnvironmentChoice {
+  const sourceDetail = item.source === 'local'
+    ? 'Local manifest'
+    : item.source === 'both'
+      ? 'Azure + local manifest'
+      : 'Azure';
+  const packageDetail = item.defaultPackages && Object.keys(item.defaultPackages).length > 0
+    ? `Packages: ${Object.entries(item.defaultPackages).map(([name, version]) => `${name}@${version}`).join(', ')}`
+    : item.description;
+
+  return {
+    label: item.name,
+    value: item.name,
+    description: [[item.language, item.version].filter(Boolean).join(' '), sourceDetail].filter(Boolean).join(' · '),
+    detail: packageDetail,
+    language: item.language,
+    version: item.version,
+    source: item.source,
+  };
+}
+
 async function getRunbookTypeChoices(
   azure: AzureService,
   subscriptionId: string,
@@ -123,7 +260,7 @@ async function getRunbookTypeChoices(
   ];
 
   try {
-    const runtimeEnvironments = await azure.listRuntimeEnvironments(subscriptionId, resourceGroup, accountName);
+    const runtimeEnvironments = await mergedRuntimeEnvironments(azure, subscriptionId, resourceGroup, accountName, outputChannel);
     if (runtimeEnvironments.length === 0) { return fallback; }
 
     const runtimeChoices = runtimeEnvironments
@@ -182,53 +319,43 @@ async function pickRuntimeEnvironmentForPublish(
   runbookType: string,
   outputChannel: vscode.OutputChannel,
   currentEnv?: string
-): Promise<{ env: string | undefined } | null> {
-  try {
-    const runtimeEnvironments = await azure.listRuntimeEnvironments(subscriptionId, resourceGroup, accountName);
-    // Show all environments of the same language so the user can freely upgrade
-    // or change the runtime (e.g. move a PS 5.1 runbook to a PS 7.2 environment).
-    const language = runbookType.toLowerCase().startsWith('python') ? 'python' : 'powershell';
-    const compatible = runtimeEnvironments
-      .filter(item => (item.language ?? '').toLowerCase() === language)
-      .map<RuntimeEnvironmentChoice>(item => ({
-        label: item.name,
-        value: item.name,
-        description: [item.language, item.version].filter(Boolean).join(' '),
-        detail: item.defaultPackages && Object.keys(item.defaultPackages).length > 0
-          ? `Packages: ${Object.entries(item.defaultPackages).map(([name, version]) => `${name}@${version}`).join(', ')}`
-          : item.description,
-        language: item.language,
-      }));
+): Promise<{ env: string | undefined; version?: string; source?: RuntimeEnvironmentSource } | null> {
+  const runtimeEnvironments = await mergedRuntimeEnvironments(azure, subscriptionId, resourceGroup, accountName, outputChannel);
+  // Show all environments of the same language so the user can freely upgrade
+  // or change the runtime (e.g. move a PS 5.1 runbook to a PS 7.2 environment).
+  const language = runbookType.toLowerCase().startsWith('python') ? 'python' : 'powershell';
+  const compatible = runtimeEnvironments
+    .filter(item => (item.language ?? '').toLowerCase() === language)
+    .map(runtimeEnvironmentChoice);
 
-    if (compatible.length === 0) { return { env: currentEnv }; }
-
-    const noneChoice: RuntimeEnvironmentChoice = {
-      label: 'No linked Runtime Environment',
-      value: '',
-      description: 'Keep the classic runbook type only',
-    };
-    const preferred = compatible.find(item => item.value === currentEnv);
-    // When no current env is set, default to "None" first so the user doesn't
-    // accidentally link an incompatible or unintended runtime environment.
-    const ordered = preferred
-      ? [
-          { ...preferred, description: preferred.description ? `${preferred.description} · Current` : 'Current' },
-          ...compatible.filter(item => item.value !== preferred.value),
-          noneChoice,
-        ]
-      : [noneChoice, ...compatible];
-
-    const selected = await vscode.window.showQuickPick(ordered, {
-      title: 'Select Runtime Environment',
-      placeHolder: 'Select a runtime environment for this runbook',
-      ignoreFocusOut: true,
-    });
-    if (!selected) { return null; }  // user cancelled (Escape)
-    return { env: selected.value || undefined };
-  } catch (err) {
-    outputChannel.appendLine(`[runtime-environment-prompt-fallback] ${accountName}: ${errMessage(err)}`);
-    return { env: currentEnv };  // proceed unchanged on error
+  if (compatible.length === 0) {
+    void vscode.window.showWarningMessage(`No ${language === 'python' ? 'Python' : 'PowerShell'} Execution Environments were found in Azure or the local runtime environments manifest.`);
+    return { env: currentEnv };
   }
+
+  const noneChoice: RuntimeEnvironmentChoice = {
+    label: 'No linked Runtime Environment',
+    value: '',
+    description: 'Keep the classic runbook type only',
+  };
+  const preferred = compatible.find(item => item.value === currentEnv);
+  // When no current env is set, default to "None" first so the user doesn't
+  // accidentally link an incompatible or unintended runtime environment.
+  const ordered = preferred
+    ? [
+        { ...preferred, description: preferred.description ? `${preferred.description} · Current` : 'Current' },
+        ...compatible.filter(item => item.value !== preferred.value),
+        noneChoice,
+      ]
+    : [noneChoice, ...compatible];
+
+  const selected = await vscode.window.showQuickPick(ordered, {
+    title: 'Select Runtime Environment',
+    placeHolder: 'Select a runtime environment for this runbook',
+    ignoreFocusOut: true,
+  });
+  if (!selected) { return null; }  // user cancelled (Escape)
+  return { env: selected.value || undefined, version: selected.value ? selected.version : undefined, source: selected.source };
 }
 
 async function promptForRuntimeEnvironment(
@@ -239,49 +366,39 @@ async function promptForRuntimeEnvironment(
   runbookType: string,
   outputChannel: vscode.OutputChannel,
   preferredRuntimeEnvironment?: string
-): Promise<string | undefined> {
-  try {
-    const runtimeEnvironments = await azure.listRuntimeEnvironments(subscriptionId, resourceGroup, accountName);
-    const language = runbookType.toLowerCase().startsWith('python') ? 'python' : 'powershell';
-    const compatible = runtimeEnvironments
-      .filter(item => (item.language ?? '').toLowerCase() === language)
-      .map<RuntimeEnvironmentChoice>(item => ({
-        label: item.name,
-        value: item.name,
-        description: [item.language, item.version].filter(Boolean).join(' '),
-        detail: item.defaultPackages && Object.keys(item.defaultPackages).length > 0
-          ? `Packages: ${Object.entries(item.defaultPackages).map(([name, version]) => `${name}@${version}`).join(', ')}`
-          : item.description,
-        language: item.language,
-      }));
+): Promise<RuntimeEnvironmentSelection | undefined> {
+  const runtimeEnvironments = await mergedRuntimeEnvironments(azure, subscriptionId, resourceGroup, accountName, outputChannel);
+  const language = runbookType.toLowerCase().startsWith('python') ? 'python' : 'powershell';
+  const compatible = runtimeEnvironments
+    .filter(item => (item.language ?? '').toLowerCase() === language)
+    .map(runtimeEnvironmentChoice);
 
-    if (compatible.length === 0) { return undefined; }
-
-    const noneChoice: RuntimeEnvironmentChoice = {
-      label: 'No linked Runtime Environment',
-      value: '',
-      description: 'Keep the classic runbook type only',
-    };
-
-    const preferred = compatible.find(item => item.value === preferredRuntimeEnvironment);
-    const ordered = preferred
-      ? [
-          { ...preferred, description: preferred.description ? `${preferred.description} · Current selection` : 'Current selection' },
-          ...compatible.filter(item => item.value !== preferred.value),
-          noneChoice,
-        ]
-      : [...compatible, noneChoice];
-
-    const selected = await vscode.window.showQuickPick(ordered, {
-      title: 'Select Runtime Environment',
-      placeHolder: `Select a runtime environment (${language === 'python' ? 'Python' : 'PowerShell'})`,
-    });
-    if (!selected) { return undefined; }
-    return selected.value || undefined;
-  } catch (err) {
-    outputChannel.appendLine(`[runtime-environment-prompt-fallback] ${accountName}: ${errMessage(err)}`);
+  if (compatible.length === 0) {
+    void vscode.window.showWarningMessage(`No ${language === 'python' ? 'Python' : 'PowerShell'} Execution Environments were found in Azure or the local runtime environments manifest.`);
     return undefined;
   }
+
+  const noneChoice: RuntimeEnvironmentChoice = {
+    label: 'No linked Runtime Environment',
+    value: '',
+    description: 'Keep the classic runbook type only',
+  };
+
+  const preferred = compatible.find(item => item.value === preferredRuntimeEnvironment);
+  const ordered = preferred
+    ? [
+        { ...preferred, description: preferred.description ? `${preferred.description} · Current selection` : 'Current selection' },
+        ...compatible.filter(item => item.value !== preferred.value),
+        noneChoice,
+      ]
+    : [...compatible, noneChoice];
+
+  const selected = await vscode.window.showQuickPick(ordered, {
+    title: 'Select Runtime Environment',
+    placeHolder: `Select a runtime environment (${language === 'python' ? 'Python' : 'PowerShell'})`,
+  });
+  if (!selected) { return undefined; }
+  return selected.value ? { name: selected.value, version: selected.version, source: selected.source } : undefined;
 }
 
 /**
@@ -292,8 +409,18 @@ export class RunbookCommands {
   constructor(
     private readonly azure: AzureService,
     private readonly workspace: WorkspaceManager,
-    private readonly outputChannel: vscode.OutputChannel
+    private readonly outputChannel: vscode.OutputChannel,
+    private readonly cicd?: Pick<CiCdGenerator, 'refreshRuntimeEnvironmentsManifest'>
   ) {}
+
+  private async refreshRuntimeEnvironmentsManifest(accountName: string): Promise<void> {
+    if (!this.cicd) { return; }
+    try {
+      await this.cicd.refreshRuntimeEnvironmentsManifest(accountName);
+    } catch (err) {
+      this.outputChannel.appendLine(`[runbook-runtime-manifest-error] ${accountName}: ${errMessage(err)}`);
+    }
+  }
 
   async fetchRunbook(runbook: RunbookSummary, type: 'published' | 'draft'): Promise<void> {
     if (!this.workspace.isWorkspaceOpen) {
@@ -347,13 +474,15 @@ export class RunbookCommands {
     runbook: RunbookSummary,
     options?: { skipConfirm?: boolean; suppressSuccessMessage?: boolean }
   ): Promise<void> {
-    const local = this.workspace.readRunbookFile(runbook.accountName, runbook.name, runbook.runbookType);
+  const local = this.workspace.readRunbookFile(runbook.accountName, runbook.name, runbook.runbookType);
     if (local === undefined) {
       void vscode.window.showErrorMessage(
         `No local copy of "${runbook.name}" found. Fetch it first.`
       );
       return;
     }
+
+    let selectedRuntimeEnvironmentSource: RuntimeEnvironmentSource | undefined;
 
     if (!options?.skipConfirm) {
       // Step 1: pick runtime environment
@@ -391,19 +520,22 @@ export class RunbookCommands {
       // Step 3: apply runtime environment change if needed
       if (envResult.env !== runbook.runtimeEnvironment) {
         try {
-          await vscode.window.withProgress(
-            { location: vscode.ProgressLocation.Notification, title: `Updating runtime environment for "${runbook.name}"…` },
-            () => this.azure.updateRunbookRuntimeEnvironment(
-              runbook.subscriptionId,
-              runbook.resourceGroupName,
-              runbook.accountName,
-              runbook.name,
-              runbook.runbookType,
-              envResult.env ?? ''
-            )
-          );
-          this.workspace.setRunbookMeta(runbook.accountName, runbook.name, runbook.runbookType, envResult.env);
-          this.outputChannel.appendLine(`[publish] ${runbook.name} runtime environment → ${envResult.env ?? 'none'}`);
+          if (envResult.source !== 'local') {
+            await vscode.window.withProgress(
+              { location: vscode.ProgressLocation.Notification, title: `Updating runtime environment for "${runbook.name}"…` },
+              () => this.azure.updateRunbookRuntimeEnvironment(
+                runbook.subscriptionId,
+                runbook.resourceGroupName,
+                runbook.accountName,
+                runbook.name,
+                runbook.runbookType,
+                envResult.env ?? ''
+              )
+            );
+          }
+          this.workspace.setRunbookMeta(runbook.accountName, runbook.name, runbook.runbookType, envResult.env, envResult.version);
+          selectedRuntimeEnvironmentSource = envResult.source;
+          this.outputChannel.appendLine(`[publish] ${runbook.name} runtime environment → ${envResult.env ?? 'none'}${envResult.source === 'local' ? ' (saved locally — environment not deployed in Azure yet)' : ''}`);
           runbook = { ...runbook, runtimeEnvironment: envResult.env };
         } catch (err) {
           this.outputChannel.appendLine(`[publish-runtime-error] ${runbook.name}: ${errMessage(err)}`);
@@ -434,7 +566,7 @@ export class RunbookCommands {
           );
           // Step 3: re-apply runtime environment after publish — Azure may reset it
           // during the draft upload/publish cycle, so we enforce it as a final PATCH.
-          if (runbook.runtimeEnvironment) {
+          if (runbook.runtimeEnvironment && selectedRuntimeEnvironmentSource !== 'local') {
             try {
               await this.azure.updateRunbookRuntimeEnvironment(
                 runbook.subscriptionId,
@@ -730,7 +862,7 @@ export class RunbookCommands {
     });
     if (!typeChoice) { return; }
 
-    const runtimeEnvironment = await promptForRuntimeEnvironment(
+    const runtimeEnvChoice = await promptForRuntimeEnvironment(
       this.azure,
       subscriptionId,
       resourceGroup,
@@ -739,6 +871,7 @@ export class RunbookCommands {
       this.outputChannel,
       prefill?.runtimeEnvironment
     );
+    const runtimeEnvironment = runtimeEnvChoice?.name;
 
     const description = await vscode.window.showInputBox({
       title: 'Runbook Description (optional)',
@@ -754,17 +887,23 @@ export class RunbookCommands {
           const effectiveRunbookType = runtimeEnvironment
             ? normalizeRunbookTypeForRuntimeEnvironment(typeChoice.value)
             : typeChoice.value;
+          const azureRunbookType = runtimeEnvChoice?.source === 'local'
+            ? typeChoice.value
+            : effectiveRunbookType;
           await this.azure.createRunbook(
             subscriptionId,
             resourceGroup,
             accountName,
             accountLocation,
             name,
-            effectiveRunbookType,
+            azureRunbookType,
             description ?? '',
-            runtimeEnvironment
+            runtimeEnvChoice?.source === 'local' ? undefined : runtimeEnvironment
           );
-          this.workspace.setRunbookMeta(accountName, name, effectiveRunbookType, runtimeEnvironment);
+          this.workspace.setRunbookMeta(accountName, name, effectiveRunbookType, runtimeEnvironment, runtimeEnvChoice?.version);
+          if (runtimeEnvironment) {
+            await this.refreshRuntimeEnvironmentsManifest(accountName);
+          }
           this.outputChannel.appendLine(
             `[create] ${name} (${typeChoice.label}${runtimeEnvironment ? ` · runtime ${runtimeEnvironment}` : ''}) created in ${accountName}`
           );
@@ -784,8 +923,98 @@ export class RunbookCommands {
       : undefined;
   }
 
-  async changeRunbookRuntimeEnvironment(runbook: RunbookSummary): Promise<void> {
-    const runtimeEnvironment = await promptForRuntimeEnvironment(
+  /**
+   * Applies one Execution Environment choice to several runbooks at once.
+   * Prompts a single time (based on the first runbook); only runbooks in the
+   * same Automation Account with the same language are updated, since Runtime
+   * Environments are account-scoped and language-specific.
+   */
+  async changeRunbookRuntimeEnvironmentBulk(
+    targets: Array<{ runbook: RunbookSummary; localOnly: boolean }>
+  ): Promise<void> {
+    if (targets.length === 0) { return; }
+    if (targets.length === 1) {
+      return this.changeRunbookRuntimeEnvironment(targets[0].runbook, { localOnly: targets[0].localOnly });
+    }
+
+    const first = targets[0].runbook;
+    const languageOf = (runbookType: string) => runbookType.toLowerCase().startsWith('python') ? 'python' : 'powershell';
+    const applicable = targets.filter(({ runbook }) =>
+      runbook.subscriptionId === first.subscriptionId &&
+      runbook.resourceGroupName === first.resourceGroupName &&
+      runbook.accountName === first.accountName &&
+      languageOf(runbook.runbookType) === languageOf(first.runbookType)
+    );
+    const skipped = targets.length - applicable.length;
+
+    const runtimeEnvChoice = await promptForRuntimeEnvironment(
+      this.azure,
+      first.subscriptionId,
+      first.resourceGroupName,
+      first.accountName,
+      first.runbookType,
+      this.outputChannel,
+      first.runtimeEnvironment
+    );
+    if (!runtimeEnvChoice) { return; }
+    const runtimeEnvironment = runtimeEnvChoice.name;
+
+    const failures: string[] = [];
+    let savedLocally = 0;
+
+    await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: `Updating Execution Environment for ${applicable.length} runbooks…` },
+      async () => {
+        for (const { runbook, localOnly } of applicable) {
+          try {
+            const saveOnly = localOnly || runtimeEnvChoice.source === 'local';
+            if (saveOnly) {
+              savedLocally++;
+            } else {
+              await this.azure.updateRunbookRuntimeEnvironment(
+                runbook.subscriptionId,
+                runbook.resourceGroupName,
+                runbook.accountName,
+                runbook.name,
+                runbook.runbookType,
+                runtimeEnvironment
+              );
+            }
+            this.workspace.setRunbookMeta(runbook.accountName, runbook.name, runbook.runbookType, runtimeEnvironment, runtimeEnvChoice.version);
+            this.outputChannel.appendLine(
+              `[runbook-runtime] ${runbook.name} → ${runtimeEnvironment}${saveOnly ? ' (saved locally — applied when uploaded, published, or deployed by pipeline)' : ''}`
+            );
+          } catch (err) {
+            failures.push(runbook.name);
+            this.outputChannel.appendLine(`[runbook-runtime-error] ${runbook.name}: ${errMessage(err)}`);
+          }
+        }
+      }
+    );
+
+    const okCount = applicable.length - failures.length;
+    if (okCount > 0) {
+      await this.refreshRuntimeEnvironmentsManifest(first.accountName);
+    }
+    const parts: string[] = [];
+    if (okCount > 0) {
+      parts.push(
+        `Updated ${okCount} runbook(s) to Execution Environment "${runtimeEnvironment}"` +
+        (savedLocally > 0 ? ` (${savedLocally} saved locally — applied when uploaded, published, or deployed by pipeline)` : '') + '.'
+      );
+    }
+    if (skipped > 0) {
+      parts.push(`Skipped ${skipped} runbook(s) from a different account or language.`);
+    }
+    if (failures.length > 0) {
+      void vscode.window.showErrorMessage(`Failed to update: ${failures.join(', ')}. ${parts.join(' ')}`);
+    } else {
+      void vscode.window.showInformationMessage(parts.join(' '));
+    }
+  }
+
+  async changeRunbookRuntimeEnvironment(runbook: RunbookSummary, options?: { localOnly?: boolean }): Promise<void> {
+    const runtimeEnvChoice = await promptForRuntimeEnvironment(
       this.azure,
       runbook.subscriptionId,
       runbook.resourceGroupName,
@@ -794,7 +1023,20 @@ export class RunbookCommands {
       this.outputChannel,
       runbook.runtimeEnvironment
     );
-    if (!runtimeEnvironment) { return; }
+    if (!runtimeEnvChoice) { return; }
+    const runtimeEnvironment = runtimeEnvChoice.name;
+
+    if (options?.localOnly || runtimeEnvChoice.source === 'local') {
+      // Runbook only exists locally — persist the choice in workspace metadata;
+      // it is applied to Azure when the runbook is uploaded, published, or deployed by pipeline.
+      this.workspace.setRunbookMeta(runbook.accountName, runbook.name, runbook.runbookType, runtimeEnvironment, runtimeEnvChoice.version);
+      await this.refreshRuntimeEnvironmentsManifest(runbook.accountName);
+      this.outputChannel.appendLine(`[runbook-runtime] ${runbook.name} → ${runtimeEnvironment} (saved locally)`);
+      void vscode.window.showInformationMessage(
+        `Execution Environment "${runtimeEnvironment}" was saved locally for "${runbook.name}" and will be applied when the environment exists in Azure or the pipeline deploys it.`
+      );
+      return;
+    }
 
     await vscode.window.withProgress(
       { location: vscode.ProgressLocation.Notification, title: `Updating Runtime Environment for ${runbook.name}…` },
@@ -808,7 +1050,8 @@ export class RunbookCommands {
             runbook.runbookType,
             runtimeEnvironment
           );
-          this.workspace.setRunbookMeta(runbook.accountName, runbook.name, runbook.runbookType, runtimeEnvironment);
+          this.workspace.setRunbookMeta(runbook.accountName, runbook.name, runbook.runbookType, runtimeEnvironment, runtimeEnvChoice.version);
+          await this.refreshRuntimeEnvironmentsManifest(runbook.accountName);
           this.outputChannel.appendLine(`[runbook-runtime] ${runbook.name} → ${runtimeEnvironment}`);
           void vscode.window.showInformationMessage(
             `Updated "${runbook.name}" to use Runtime Environment "${runtimeEnvironment}".`

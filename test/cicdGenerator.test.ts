@@ -161,3 +161,32 @@ describe('CiCdGenerator template seeding', () => {
     assert.ok(fs.existsSync(path.join(workspace.pipelineTemplatesDir, 'scripts', 'deploy-assets.py')));
   });
 });
+
+describe('CiCdGenerator runtime environment manifest refresh', () => {
+  it('writes deployable runtime environments for local assignments with metadata', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rb-cicd-runtime-'));
+    _testState.workspaceFolders = [{ uri: { fsPath: tmpDir } }];
+
+    const workspace = new WorkspaceManager();
+    await workspace.initWorkspace('acct-1', 'rg-1', 'sub-1', 'Sub One', 'westeurope');
+    workspace.setRunbookMeta('acct-1', 'Cleanup', 'PowerShell72', 'PowerShell-7.2', '7.2');
+
+    const azure = {
+      listRuntimeEnvironments: async () => [
+        { name: 'PowerShell-7.2', language: 'PowerShell', version: '7.2' },
+      ],
+    } as any;
+    const gen = new CiCdGenerator(workspace, { appendLine: () => undefined } as any, azure);
+
+    await gen.refreshRuntimeEnvironmentsManifest('acct-1');
+
+    const manifestPath = path.join(tmpDir, 'aaccounts', 'acct-1', 'pipelines', 'jsons', 'runtimeEnvironments.acct-1.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    assert.deepEqual(manifest.runtimeEnvironments, [
+      { name: 'PowerShell-7.2', language: 'PowerShell', version: '7.2', location: 'westeurope' },
+    ]);
+    assert.equal(manifest.assignedRuntimeEnvironments, undefined);
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+});

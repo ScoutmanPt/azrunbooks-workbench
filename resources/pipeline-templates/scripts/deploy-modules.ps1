@@ -15,6 +15,8 @@
 .PARAMETER ResourceGroup        Resource group containing the account.
 .PARAMETER SubscriptionId       Azure subscription ID.
 .PARAMETER PipelineRoot         Folder that contains the jsons/ subfolder with the modules manifest.
+.PARAMETER ManifestAccountName  Account name used in modules.<account>.json.
+                                Defaults to AccountName.
 .PARAMETER StagingStorageAccount Azure Storage account name used to stage local modules.
                                  Optional — auto-derived and created when local modules exist.
 .PARAMETER StagingContainer     Blob container name for staging (default: automation-modules).
@@ -24,11 +26,16 @@ param(
   [Parameter(Mandatory)] [string] $ResourceGroup,
   [Parameter(Mandatory)] [string] $SubscriptionId,
   [Parameter(Mandatory)] [string] $PipelineRoot,
+  [string] $ManifestAccountName = '',
   [string] $StagingStorageAccount = '',
   [string] $StagingContainer      = 'automation-modules'
 )
 
-$modulesManifest = Join-Path $PipelineRoot 'jsons' ("modules.{0}.json" -f $AccountName)
+if (-not $ManifestAccountName) {
+  $ManifestAccountName = $AccountName
+}
+
+$modulesManifest = Join-Path $PipelineRoot 'jsons' ("modules.{0}.json" -f $ManifestAccountName)
 
 if (-not (Test-Path $modulesManifest)) {
   Write-Host "No module manifest at $modulesManifest — skipping."

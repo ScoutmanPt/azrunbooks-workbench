@@ -1,0 +1,140 @@
+name: Deploy {{DEPLOY_SCOPE_LABEL}} (Dev → Test → Prod)
+
+#
+# Automation Assets (variables/credentials/connections/certificates) — one-time setup:
+#   1. Base64-encode your local.settings.json:
+#        macOS/Linux: base64 -w0 local.settings.json
+#        Windows:     [Convert]::ToBase64String([IO.File]::ReadAllBytes("local.settings.json"))
+#   2. In GitHub → Settings → Secrets and variables → Actions → New repository secret,
+#      add it as LOCAL_SETTINGS_JSON_BASE64.
+#   If no secret is set, the restore step below no-ops and the assets deployment step
+#   skips gracefully (as before).
+#
+# The same AZURE_CLIENT_ID service principal deploys to all three stages below — grant
+# it access (e.g. Contributor) on the dev, test, AND prod resource groups.
+#
+# Stages run one after another (test needs: deploy_dev, prod needs: deploy_test) — a
+# failure in an earlier stage stops the rest. Each job also declares an `environment:`
+# (dev/test/prod); configure required reviewers per environment under Settings →
+# Environments to add a manual approval gate before test and/or prod.
+#
+
+on:
+  push:
+    branches: [main]
+    paths:
+{{PATH_FILTERS}}
+
+jobs:
+  deploy_dev:
+    runs-on: ubuntu-latest
+    environment: dev
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Restore Automation Assets (optional)
+        shell: pwsh
+        env:
+          LOCAL_SETTINGS_JSON_BASE64: ${{ secrets.LOCAL_SETTINGS_JSON_BASE64 }}
+        run: |
+          if ($env:LOCAL_SETTINGS_JSON_BASE64) {
+            [IO.File]::WriteAllBytes('local.settings.json', [Convert]::FromBase64String($env:LOCAL_SETTINGS_JSON_BASE64))
+          } else {
+            Write-Host "No LOCAL_SETTINGS_JSON_BASE64 secret set — asset deployment will skip gracefully."
+          }
+
+      - name: Deploy {{DEPLOY_SCOPE_LABEL}} (dev)
+        shell: pwsh
+        run: |
+          $accountName    = "{{DEV_ACCOUNT_NAME}}"
+          $resourceGroup  = "{{DEV_RESOURCE_GROUP}}"
+          $subscriptionId = "{{SUBSCRIPTION_ID}}"
+{{DEPLOY_SCRIPT}}
+
+  deploy_test:
+    needs: deploy_dev
+    runs-on: ubuntu-latest
+    environment: test
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Restore Automation Assets (optional)
+        shell: pwsh
+        env:
+          LOCAL_SETTINGS_JSON_BASE64: ${{ secrets.LOCAL_SETTINGS_JSON_BASE64 }}
+        run: |
+          if ($env:LOCAL_SETTINGS_JSON_BASE64) {
+            [IO.File]::WriteAllBytes('local.settings.json', [Convert]::FromBase64String($env:LOCAL_SETTINGS_JSON_BASE64))
+          } else {
+            Write-Host "No LOCAL_SETTINGS_JSON_BASE64 secret set — asset deployment will skip gracefully."
+          }
+
+      - name: Deploy {{DEPLOY_SCOPE_LABEL}} (test)
+        shell: pwsh
+        run: |
+          $accountName    = "{{TEST_ACCOUNT_NAME}}"
+          $resourceGroup  = "{{TEST_RESOURCE_GROUP}}"
+          $subscriptionId = "{{SUBSCRIPTION_ID}}"
+{{DEPLOY_SCRIPT}}
+
+  deploy_prod:
+    needs: deploy_test
+    runs-on: ubuntu-latest
+    environment: prod
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Restore Automation Assets (optional)
+        shell: pwsh
+        env:
+          LOCAL_SETTINGS_JSON_BASE64: ${{ secrets.LOCAL_SETTINGS_JSON_BASE64 }}
+        run: |
+          if ($env:LOCAL_SETTINGS_JSON_BASE64) {
+            [IO.File]::WriteAllBytes('local.settings.json', [Convert]::FromBase64String($env:LOCAL_SETTINGS_JSON_BASE64))
+          } else {
+            Write-Host "No LOCAL_SETTINGS_JSON_BASE64 secret set — asset deployment will skip gracefully."
+          }
+
+      - name: Deploy {{DEPLOY_SCOPE_LABEL}} (prod)
+        shell: pwsh
+        run: |
+          $accountName    = "{{PROD_ACCOUNT_NAME}}"
+          $resourceGroup  = "{{PROD_RESOURCE_GROUP}}"
+          $subscriptionId = "{{SUBSCRIPTION_ID}}"
+{{DEPLOY_SCRIPT}}

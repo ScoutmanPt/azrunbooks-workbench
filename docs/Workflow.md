@@ -166,10 +166,26 @@ The pipeline is built around a single orchestrator script at `aaccounts/<account
 1. **deploy-infrastructure.ps1** — deploys the Automation Account via Bicep
 2. **deploy-modules.ps1** — imports PowerShell Gallery and local modules
 3. **deploy-runbooks.ps1** — creates or updates all runbook files
-4. **deploy-assets.ps1** — deploys variables, credentials, connections, and certificates
+4. **deploy-assets.ps1** — deploys variables, credentials, connections, and certificates,
+   all sourced from `local.settings.json` (never committed to git — see below)
 5. **deploy-schedules.ps1** — creates schedules and links them to runbooks
 
 The pipeline can also be run locally by calling `deploy.ps1` directly with `-Login` for interactive Azure authentication.
+
+### Supplying secrets to CI/CD
+
+`local.settings.json` holds every asset value that can contain a secret (variable values,
+credential passwords, connection field values, and certificate `Base64`/`Password`). It's
+gitignored by default, so CI/CD needs it delivered out-of-band rather than committed:
+
+- **GitLab**: upload it as a Secure File named `settings.json` (Settings → CI/CD → Secure Files).
+- **Azure DevOps**: upload it as a Secure File named `automation-local-settings.json`
+  (Pipelines → Library → Secure files), downloaded via the `DownloadSecureFile@1` task.
+- **GitHub Actions**: base64-encode it and store it as a repository secret named
+  `LOCAL_SETTINGS_JSON_BASE64` (Settings → Secrets and variables → Actions).
+
+If none of these are configured, the corresponding pipeline step no-ops and `deploy-assets.ps1`
+skips asset deployment gracefully — runbook/module/schedule deployment is unaffected.
 
 ### Local Module Support
 

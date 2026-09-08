@@ -1,20 +1,27 @@
+import * as fs from 'fs';
+import * as path from 'path';
 import * as vscode from 'vscode';
 import type { AzureAutomationAccount, AzureService } from './azureService';
-import type { AssetTab, AssetsPanelState, AssetsPanelMessage } from './assetsShared';
-import { esc, errMsg, SUPPORTED_RUNTIME_VERSIONS } from './assetsShared';
+import type {
+  AssetCreateTarget, AssetTab, AssetsPanelState, AssetsPanelMessage,
+  ConnectionFormData, CredentialFormData, RuntimeEnvironmentItem, VariableFormData,
+} from './assetsShared';
+import { esc, errMsg, isAzureResourceNotFoundError, SUPPORTED_RUNTIME_VERSIONS } from './assetsShared';
 import type { AuthManager } from './authManager';
 import type { LocalRunner } from './localRunner';
 import type { WorkspaceManager } from './workspaceManager';
-import { executeInstallModuleForLocalDebug } from './installModuleCommands';
+import type { CiCdGenerator } from './cicdGenerator';
+import { executeInstallModuleForLocalDebug, removeModuleFromPipelineManifests } from './installModuleCommands';
 import { executeDeployModuleToAzure } from './deployModuleCommands';
 import {
   CONNECTION_TYPE_KEY, CONNECTION_DESCRIPTION_KEY,
-  CERTIFICATE_BASE64_KEY, CERTIFICATE_EXPORTABLE_KEY, CERTIFICATE_DESCRIPTION_KEY,
+  CERTIFICATE_BASE64_KEY, CERTIFICATE_EXPORTABLE_KEY, CERTIFICATE_DESCRIPTION_KEY, CERTIFICATE_PASSWORD_KEY,
 } from './assetHelpers';
 import { loadModules, renderModulesPane, MODULES_CSS, MODULES_SCRIPT } from './assetsTabModules';
 import {
   loadRuntimeEnvironments, renderRuntimeEnvironmentsPane,
   renderRuntimeEnvironmentsFormBody, renderRuntimeEnvironmentsSubmitButton, RUNTIME_ENVIRONMENTS_FORM_SCRIPT,
+  upsertLocalRuntimeEnvironment, removeLocalRuntimeEnvironment,
 } from './assetsTabRuntimeEnvironments';
 
 // ── Tab components ────────────────────────────────────────────────────────────
@@ -136,10 +143,11 @@ export class AssetsPanel implements vscode.Disposable {
     private readonly outputChannel: vscode.OutputChannel,
     private readonly auth: AuthManager,
     private readonly runner: LocalRunner,
-    private readonly workspace: WorkspaceManager
+    private readonly workspace: WorkspaceManager,
+    private readonly cicd?: CiCdGenerator
   ) {}
 
-  async openForAccount(account: AzureAutomationAccount): Promise<void> {
+  async openForAccount(account: AzureAutomationAccount, initialTab: AssetTab = 'variables'): Promise<void> {
     if (!this.panel) {
       this.panel = vscode.window.createWebviewPanel(
         'runbookWorkbench.assets',
@@ -157,14 +165,14 @@ export class AssetsPanel implements vscode.Disposable {
 
     this.state = {
       account,
-      activeTab: 'variables',
+      activeTab: initialTab,
       variables:    { items: [], loading: true },
       credentials:  { items: [], loading: true },
       connections:  { items: [], loading: true },
       certificates: { items: [], loading: true },
       modules:      { items: [], loading: true },
       runtimeEnvironments: { items: [], loading: true },
-      form: { open: false, mode: 'new', tab: 'variables', loading: false },
+      form: { open: false, mode: 'new', tab: initialTab, loading: false },
     };
     this.panel.title = `Assets – ${account.name}`;
     this.render();
@@ -207,81 +215,208 @@ export class AssetsPanel implements vscode.Disposable {
         this.render();
         break;
 
-      case 'submitVariableForm':    await this.runSubmit('variables',    () => {
+      case 'submitVariableForm': {
+        let saveLocal = this.state.form.mode === 'edit';
+        await this.runSubmit('variables', async () => {
         const err = validateVariableForm(msg.formData);
         if (err) { throw new Error(err); }
-        return submitVariable(this.azure, this.state.account, msg.formData);
+        const target = this.createTargetForForm(msg.formData.target);
+        if (target === 'local') {
+          this.saveLocalVariable(msg.formData);
+          saveLocal = false;
+          return;
+        }
+        try {
+          await submitVariable(this.azure, this.state.account, msg.formData);
+        } catch (e) {
+          if (target === 'auto' && isAzureResourceNotFoundError(e)) {
+            this.saveLocalVariable(msg.formData);
+            saveLocal = false;
+            this.outputChannel.appendLine(`[assets] Automation Account "${this.state.account.name}" is not available; saved variable "${msg.formData.name.trim()}" locally.`);
+            void vscode.window.showInformationMessage(`Variable "${msg.formData.name.trim()}" saved locally because the Automation Account was not found in Azure.`);
+            return;
+          }
+          throw e;
+        }
       }, msg.formData as unknown as Record<string, unknown>, () => {
-        const fd = msg.formData;
-        const settings = this.workspace.readLocalSettings(this.state.account.name);
-        settings.Assets.Variables[fd.name.trim()] = fd.isEncrypted ? (settings.Assets.Variables[fd.name.trim()] ?? '') : fd.value;
-        this.workspace.writeLocalSettings(this.state.account.name, settings);
-      }); break;
+        if (!saveLocal) { return; }
+        this.saveLocalVariable(msg.formData);
+      });
+      break;
+      }
 
-      case 'submitCredentialForm':  await this.runSubmit('credentials',  () => {
+      case 'submitCredentialForm': {
+        let saveLocal = this.state.form.mode === 'edit';
+        await this.runSubmit('credentials', async () => {
         const err = validateCredentialForm(msg.formData, this.state.form.mode);
         if (err) { throw new Error(err); }
-        return submitCredential(this.azure, this.state.account, msg.formData, this.state.form.mode);
+        const target = this.createTargetForForm(msg.formData.target);
+        if (target === 'local') {
+          this.saveLocalCredential(msg.formData);
+          saveLocal = false;
+          return;
+        }
+        try {
+          await submitCredential(this.azure, this.state.account, msg.formData, this.state.form.mode);
+        } catch (e) {
+          if (target === 'auto' && isAzureResourceNotFoundError(e)) {
+            this.saveLocalCredential(msg.formData);
+            saveLocal = false;
+            this.outputChannel.appendLine(`[assets] Automation Account "${this.state.account.name}" is not available; saved credential "${msg.formData.name.trim()}" locally.`);
+            void vscode.window.showInformationMessage(`Credential "${msg.formData.name.trim()}" saved locally because the Automation Account was not found in Azure.`);
+            return;
+          }
+          throw e;
+        }
       }, msg.formData as unknown as Record<string, unknown>, () => {
-        const fd = msg.formData;
-        const settings = this.workspace.readLocalSettings(this.state.account.name);
-        const existing = settings.Assets.Credentials[fd.name.trim()];
-        settings.Assets.Credentials[fd.name.trim()] = {
-          Username: fd.userName,
-          Password: existing?.Password || '',
-        };
-        this.workspace.writeLocalSettings(this.state.account.name, settings);
-      }); break;
+        if (!saveLocal) { return; }
+        this.saveLocalCredential(msg.formData);
+      });
+      break;
+      }
 
-      case 'submitConnectionForm':  await this.runSubmit('connections',  () => {
+      case 'submitConnectionForm': {
+        let saveLocal = this.state.form.mode === 'edit';
+        await this.runSubmit('connections', async () => {
         const err = validateConnectionForm(msg.formData);
         if (err) { throw new Error(err); }
-        return submitConnection(this.azure, this.state.account, msg.formData);
+        const target = this.createTargetForForm(msg.formData.target);
+        if (target === 'local') {
+          this.saveLocalConnection(msg.formData);
+          saveLocal = false;
+          return;
+        }
+        try {
+          await submitConnection(this.azure, this.state.account, msg.formData);
+        } catch (e) {
+          if (target === 'auto' && isAzureResourceNotFoundError(e)) {
+            this.saveLocalConnection(msg.formData);
+            saveLocal = false;
+            this.outputChannel.appendLine(`[assets] Automation Account "${this.state.account.name}" is not available; saved connection "${msg.formData.name.trim()}" locally.`);
+            void vscode.window.showInformationMessage(`Connection "${msg.formData.name.trim()}" saved locally because the Automation Account was not found in Azure.`);
+            return;
+          }
+          throw e;
+        }
       }, msg.formData as unknown as Record<string, unknown>, () => {
-        const fd = msg.formData;
-        const settings = this.workspace.readLocalSettings(this.state.account.name);
-        const fieldMap: Record<string, string> = {};
-        fd.fieldKeys.forEach((k, i) => { if (k.trim()) { fieldMap[k.trim()] = fd.fieldValues[i] ?? ''; } });
-        settings.Assets.Connections[fd.name.trim()] = {
-          ...fieldMap,
-          [CONNECTION_TYPE_KEY]: fd.connectionType,
-          ...(fd.description.trim() ? { [CONNECTION_DESCRIPTION_KEY]: fd.description.trim() } : {}),
-        };
-        this.workspace.writeLocalSettings(this.state.account.name, settings);
-      }); break;
+        if (!saveLocal) { return; }
+        this.saveLocalConnection(msg.formData);
+      });
+      break;
+      }
 
-      case 'submitCertificateForm': await this.runSubmit('certificates', () => {
+      case 'submitCertificateForm': {
+        let saveLocal = this.state.form.mode === 'edit';
+        await this.runSubmit('certificates', async () => {
         const err = validateCertificateForm(msg.formData, this.state.form.mode);
         if (err) { throw new Error(err); }
-        return submitCertificate(this.azure, this.state.account, msg.formData);
+        const target = this.createTargetForForm(undefined);
+        if (target === 'local') {
+          this.saveLocalCertificate(msg.formData);
+          saveLocal = false;
+          return;
+        }
+        try {
+          await submitCertificate(this.azure, this.state.account, msg.formData);
+        } catch (e) {
+          if (!isAzureResourceNotFoundError(e)) { throw e; }
+          this.saveLocalCertificate(msg.formData);
+          saveLocal = false;
+          this.outputChannel.appendLine(`[assets] Automation Account "${this.state.account.name}" is not available; saved certificate "${msg.formData.name.trim()}" locally.`);
+          void vscode.window.showInformationMessage(`Certificate "${msg.formData.name.trim()}" saved locally because the Automation Account was not found in Azure.`);
+        }
       }, msg.formData as unknown as Record<string, unknown>, () => {
-        const fd = msg.formData;
-        const settings = this.workspace.readLocalSettings(this.state.account.name);
-        settings.Assets.Certificates[fd.name.trim()] = {
-          [CERTIFICATE_BASE64_KEY]: fd.base64Value,
-          [CERTIFICATE_EXPORTABLE_KEY]: String(fd.isExportable),
-          ...(fd.description.trim() ? { [CERTIFICATE_DESCRIPTION_KEY]: fd.description.trim() } : {}),
-        };
-        this.workspace.writeLocalSettings(this.state.account.name, settings);
-      }); break;
+        if (!saveLocal) { return; }
+        this.saveLocalCertificate(msg.formData);
+      });
+      break;
+      }
 
-      case 'submitRuntimeEnvironmentForm': await this.runSubmit('runtimeEnvironments', () => {
+      case 'browseCertificateFile': {
+        const uris = await vscode.window.showOpenDialog({
+          title: 'Select a certificate file',
+          canSelectFiles: true,
+          canSelectFolders: false,
+          canSelectMany: false,
+          filters: { 'Certificate files': ['pfx', 'p12', 'cer', 'crt'], 'All Files': ['*'] },
+          openLabel: 'Select Certificate',
+        });
+        if (uris?.length) {
+          try {
+            const base64Value = fs.readFileSync(uris[0].fsPath).toString('base64');
+            const suggestedName = path.basename(uris[0].fsPath, path.extname(uris[0].fsPath));
+            this.state.form = {
+              ...this.state.form,
+              prefill: {
+                ...msg.current,
+                name: msg.current.name.trim() || suggestedName,
+                base64Value,
+              },
+            };
+          } catch (e) {
+            this.state.form = { ...this.state.form, error: errMsg(e) };
+          }
+          this.render();
+        }
+        break;
+      }
+
+      case 'submitRuntimeEnvironmentForm': {
+        let savedTarget: 'local' | 'azure' = 'azure';
+        await this.runSubmit('runtimeEnvironments', async () => {
         const fd = msg.formData;
         if (!fd.name.trim())     { throw new Error('Name is required.'); }
         if (!fd.language.trim()) { throw new Error('Language is required.'); }
         if (!fd.version.trim())  { throw new Error('Version is required.'); }
         const pkgMap: Record<string, string> = {};
         fd.packageKeys.forEach((k, i) => { if (k.trim()) { pkgMap[k.trim()] = fd.packageVersions[i] ?? ''; } });
-        return this.azure.createRuntimeEnvironment(
-          this.state.account.subscriptionId, this.state.account.resourceGroupName, this.state.account.name,
-          { name: fd.name.trim(), location: this.state.account.location, language: fd.language, version: fd.version,
+        const item: RuntimeEnvironmentItem = {
+          name: fd.name.trim(),
+          language: fd.language,
+          version: fd.version,
+          description: fd.description.trim() || undefined,
+          defaultPackages: Object.keys(pkgMap).length > 0 ? pkgMap : undefined,
+        };
+        const request = {
+          name: item.name, location: this.state.account.location, language: fd.language, version: fd.version,
             description: fd.description.trim() || undefined,
-            defaultPackages: Object.keys(pkgMap).length > 0 ? pkgMap : undefined }
-        );
-      }, msg.formData as unknown as Record<string, unknown>); break;
+          defaultPackages: item.defaultPackages,
+        };
+        if (fd.target === 'local') {
+          upsertLocalRuntimeEnvironment(this.workspace, this.state.account.name, item);
+          savedTarget = 'local';
+          return;
+        }
+        try {
+          await this.azure.createRuntimeEnvironment(
+            this.state.account.subscriptionId, this.state.account.resourceGroupName, this.state.account.name,
+            request
+          );
+          savedTarget = 'azure';
+        } catch (e) {
+          if (fd.target === 'auto' && isAzureResourceNotFoundError(e)) {
+            upsertLocalRuntimeEnvironment(this.workspace, this.state.account.name, item);
+            savedTarget = 'local';
+            this.outputChannel.appendLine(`[assets] Azure Automation Account "${this.state.account.name}" is not available; saved runtime environment "${item.name}" locally.`);
+            void vscode.window.showInformationMessage(`Runtime environment "${item.name}" saved locally because the Automation Account was not found in Azure.`);
+            return;
+          }
+          throw e;
+        }
+      }, msg.formData as unknown as Record<string, unknown>, () => {
+        if (savedTarget === 'azure') {
+          void this.cicd?.refreshRuntimeEnvironmentsManifest(this.state.account.name);
+        }
+      });
+      break;
+      }
 
       case 'deleteSelected':
         await this.deleteSelected(msg.tab, msg.names);
+        break;
+
+      case 'syncTab':
+        await this.syncTabToAzure(msg.tab, msg.runtimeEnvironment);
         break;
 
       case 'exportCsv':  await this.exportCsv(); break;
@@ -290,7 +425,7 @@ export class AssetsPanel implements vscode.Disposable {
       case 'exportMd':   await this.exportMarkdown(); break;
 
       case 'moduleAction':
-        await this.handleModuleAction(msg.action, msg.moduleName);
+        await this.handleModuleAction(msg.action, msg.moduleName, msg.target, msg.runtimeEnvironment);
         break;
 
       case 'runtimeEnvironmentAction':
@@ -299,17 +434,150 @@ export class AssetsPanel implements vscode.Disposable {
     }
   }
 
-  private async handleModuleAction(action: 'installGallery' | 'importLocal' | 'deployToAzure', moduleName?: string): Promise<void> {
+  private createTargetForForm(target: AssetCreateTarget | undefined): AssetCreateTarget {
+    if (this.state.form.mode === 'edit') {
+      const source = this.assetSourceForName(this.state.form.tab, this.state.form.editName ?? '');
+      return source?.inLocal && !source.inAzure ? 'local' : 'auto';
+    }
+    return target ?? 'auto';
+  }
+
+  private assetSourceForName(tab: AssetTab, name: string): { inLocal?: boolean; inAzure?: boolean } | undefined {
+    const key = name.toLowerCase();
+    if (tab === 'variables') { return this.state.variables.items.find(item => item.name.toLowerCase() === key); }
+    if (tab === 'credentials') { return this.state.credentials.items.find(item => item.name.toLowerCase() === key); }
+    if (tab === 'connections') { return this.state.connections.items.find(item => item.name.toLowerCase() === key); }
+    if (tab === 'certificates') { return this.state.certificates.items.find(item => item.name.toLowerCase() === key); }
+    if (tab === 'modules') { return this.state.modules.items.find(item => item.name.toLowerCase() === key); }
+    if (tab === 'runtimeEnvironments') { return this.state.runtimeEnvironments.items.find(item => item.name.toLowerCase() === key); }
+    return undefined;
+  }
+
+  private saveLocalVariable(fd: VariableFormData): void {
+    const settings = this.workspace.readLocalSettings(this.state.account.name);
+    settings.Assets.Variables[fd.name.trim()] = fd.isEncrypted ? (settings.Assets.Variables[fd.name.trim()] ?? '') : fd.value;
+    this.workspace.writeLocalSettings(this.state.account.name, settings);
+  }
+
+  private saveLocalCredential(fd: CredentialFormData): void {
+    const settings = this.workspace.readLocalSettings(this.state.account.name);
+    const existing = settings.Assets.Credentials[fd.name.trim()];
+    settings.Assets.Credentials[fd.name.trim()] = {
+      Username: fd.userName,
+      Password: fd.password || existing?.Password || '',
+    };
+    this.workspace.writeLocalSettings(this.state.account.name, settings);
+  }
+
+  private saveLocalConnection(fd: ConnectionFormData): void {
+    const settings = this.workspace.readLocalSettings(this.state.account.name);
+    const fieldMap: Record<string, string> = {};
+    fd.fieldKeys.forEach((k, i) => { if (k.trim()) { fieldMap[k.trim()] = fd.fieldValues[i] ?? ''; } });
+    settings.Assets.Connections[fd.name.trim()] = {
+      ...fieldMap,
+      [CONNECTION_TYPE_KEY]: fd.connectionType,
+      ...(fd.description.trim() ? { [CONNECTION_DESCRIPTION_KEY]: fd.description.trim() } : {}),
+    };
+    this.workspace.writeLocalSettings(this.state.account.name, settings);
+  }
+
+  private saveLocalCertificate(fd: {
+    name: string;
+    base64Value: string;
+    isExportable: boolean;
+    description: string;
+    password: string;
+  }): void {
+    const settings = this.workspace.readLocalSettings(this.state.account.name);
+    const existing = settings.Assets.Certificates[fd.name.trim()];
+    settings.Assets.Certificates[fd.name.trim()] = {
+      [CERTIFICATE_BASE64_KEY]: fd.base64Value.trim() || existing?.[CERTIFICATE_BASE64_KEY] || '',
+      [CERTIFICATE_EXPORTABLE_KEY]: String(fd.isExportable),
+      [CERTIFICATE_PASSWORD_KEY]: fd.password.trim() || existing?.[CERTIFICATE_PASSWORD_KEY] || '',
+      ...(fd.description.trim() ? { [CERTIFICATE_DESCRIPTION_KEY]: fd.description.trim() } : {}),
+    };
+    this.workspace.writeLocalSettings(this.state.account.name, settings);
+  }
+
+  private async handleModuleAction(
+    action: 'installGallery' | 'importLocal' | 'deployToAzure' | 'uninstallLocal' | 'removeFromAzure',
+    moduleName?: string,
+    target: AssetCreateTarget = 'auto',
+    runtimeEnvironment?: string
+  ): Promise<void> {
     if (action === 'installGallery' || action === 'importLocal') {
-      await executeInstallModuleForLocalDebug(undefined, this.runner, this.outputChannel, action === 'importLocal' ? 'local' : 'gallery');
-    } else {
+      const before = new Set(this.localModuleNames().map(name => name.toLowerCase()));
+      await executeInstallModuleForLocalDebug(undefined, this.runner, this.outputChannel, action === 'importLocal' ? 'local' : 'gallery', this.cicd);
+      if (target === 'azure' || target === 'auto') {
+        const after = this.localModuleNames();
+        const newModule = after.find(name => !before.has(name.toLowerCase())) ?? after[0];
+        if (newModule) {
+          await executeDeployModuleToAzure({ moduleName: newModule, runtimeEnvironment }, this.auth, this.azure, this.workspace, this.outputChannel, this.cicd);
+        }
+      }
+    } else if (action === 'deployToAzure') {
       // deployToAzure — pass moduleName hint so it can pre-select the module
-      const itemHint = moduleName ? { moduleName } : undefined;
-      await executeDeployModuleToAzure(itemHint, this.auth, this.azure, this.workspace, this.outputChannel);
+      const itemHint = moduleName ? { moduleName, runtimeEnvironment } : { runtimeEnvironment };
+      await executeDeployModuleToAzure(itemHint, this.auth, this.azure, this.workspace, this.outputChannel, this.cicd);
+    } else if (action === 'uninstallLocal') {
+      await this.uninstallLocalModule(moduleName);
+    } else if (action === 'removeFromAzure') {
+      await this.removeModuleFromAzure(moduleName);
     }
     // Refresh modules tab after action completes
     await this.reloadTab('modules');
     this.render();
+  }
+
+  private localModuleNames(): string[] {
+    const dir = this.workspace.localModulesDir;
+    if (!fs.existsSync(dir)) { return []; }
+    return fs.readdirSync(dir, { withFileTypes: true })
+      .filter(entry => entry.isDirectory())
+      .map(entry => entry.name)
+      .sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+  }
+
+  private async uninstallLocalModule(moduleName?: string): Promise<void> {
+    if (!moduleName) { return; }
+    const confirmed = await vscode.window.showWarningMessage(
+      `Delete local module "${moduleName}" from the debug cache? It can be re-installed via "Import Local" or "From Gallery".`,
+      { modal: true }, 'Delete'
+    );
+    if (confirmed !== 'Delete') { return; }
+
+    const moduleDir = path.join(this.workspace.localModulesDir, moduleName);
+    try {
+      fs.rmSync(moduleDir, { recursive: true, force: true });
+      this.outputChannel.appendLine(`[assets] Deleted local module "${moduleName}" from ${moduleDir}`);
+    } catch (e) {
+      this.outputChannel.appendLine(`[assets] Failed to delete local module "${moduleName}": ${errMsg(e)}`);
+      void vscode.window.showErrorMessage(`Failed to delete local module "${moduleName}": ${errMsg(e)}`);
+      return;
+    }
+    // Keep every linked account's modules.<account>.json manifest in sync with the cache
+    await removeModuleFromPipelineManifests(this.cicd, this.outputChannel, moduleName);
+  }
+
+  private async removeModuleFromAzure(moduleName?: string): Promise<void> {
+    if (!moduleName) { return; }
+    const { account } = this.state;
+    const confirmed = await vscode.window.showWarningMessage(
+      `Remove module "${moduleName}" from Automation Account "${account.name}"? This cannot be undone.`,
+      { modal: true }, 'Delete'
+    );
+    if (confirmed !== 'Delete') { return; }
+
+    try {
+      await this.azure.deleteModule(account.subscriptionId, account.resourceGroupName, account.name, moduleName);
+      this.outputChannel.appendLine(`[assets] Removed module "${moduleName}" from ${account.name}`);
+    } catch (e) {
+      this.outputChannel.appendLine(`[assets] Failed to remove module "${moduleName}": ${errMsg(e)}`);
+      void vscode.window.showErrorMessage(`Failed to remove module "${moduleName}" from Azure: ${errMsg(e)}`);
+      return;
+    }
+    // Otherwise the next CI/CD deploy would silently reinstall a module just removed from Azure.
+    await removeModuleFromPipelineManifests(this.cicd, this.outputChannel, moduleName);
   }
 
   private async handleRuntimeEnvironmentAction(
@@ -326,6 +594,18 @@ export class AssetsPanel implements vscode.Disposable {
     if (!name) { return; }
     const { account } = this.state;
     try {
+      const known = this.state.runtimeEnvironments.items.find(item => item.name.toLowerCase() === name.toLowerCase());
+      if (known?.inLocal && !known.inAzure) {
+        const defaultPackages = await promptForDefaultPackages(known.defaultPackages);
+        if (defaultPackages === undefined) { return; }
+        upsertLocalRuntimeEnvironment(this.workspace, account.name, { ...known, defaultPackages });
+        this.outputChannel.appendLine(`[assets] Updated local runtime environment "${known.name}" in ${account.name}`);
+        void vscode.window.showInformationMessage(`Runtime environment "${known.name}" updated locally.`);
+        await this.reloadTab('runtimeEnvironments');
+        this.render();
+        return;
+      }
+
       const existing = await this.azure.getRuntimeEnvironment(account.subscriptionId, account.resourceGroupName, account.name, name);
       const defaultPackages = await promptForDefaultPackages(existing.defaultPackages);
       if (defaultPackages === undefined) { return; }
@@ -334,6 +614,7 @@ export class AssetsPanel implements vscode.Disposable {
       );
       this.outputChannel.appendLine(`[assets] Updated runtime environment "${existing.name}" in ${account.name}`);
       void vscode.window.showInformationMessage(`Runtime environment "${existing.name}" updated.`);
+      await this.cicd?.refreshRuntimeEnvironmentsManifest(account.name);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       this.outputChannel.appendLine(`[assets] Failed to update runtime environment: ${msg}`);
@@ -356,13 +637,14 @@ export class AssetsPanel implements vscode.Disposable {
     this.state.runtimeEnvironments = { items: [], loading: true };
     this.render();
 
+    const localSettings = this.workspace.readLocalSettings(account.name);
     const [vars, creds, conns, certs, mods, runtimes] = await Promise.all([
-      loadVariables(this.azure, account),
-      loadCredentials(this.azure, account),
-      loadConnections(this.azure, account),
-      loadCertificates(this.azure, account),
+      loadVariables(this.azure, account, localSettings),
+      loadCredentials(this.azure, account, localSettings),
+      loadConnections(this.azure, account, localSettings),
+      loadCertificates(this.azure, account, localSettings),
       loadModules(this.azure, account, this.workspace.localModulesDir),
-      loadRuntimeEnvironments(this.azure, account),
+      loadRuntimeEnvironments(this.azure, account, this.workspace),
     ]);
 
     this.state.variables    = vars;
@@ -384,13 +666,14 @@ export class AssetsPanel implements vscode.Disposable {
 
   private async reloadTab(tab: AssetTab): Promise<void> {
     const { account } = this.state;
-    if (tab === 'variables')    { this.state.variables    = await loadVariables(this.azure, account); }
-    if (tab === 'credentials')  { this.state.credentials  = await loadCredentials(this.azure, account); }
-    if (tab === 'connections')  { this.state.connections  = await loadConnections(this.azure, account); }
-    if (tab === 'certificates') { this.state.certificates = await loadCertificates(this.azure, account); }
+    const localSettings = this.workspace.readLocalSettings(account.name);
+    if (tab === 'variables')    { this.state.variables    = await loadVariables(this.azure, account, localSettings); }
+    if (tab === 'credentials')  { this.state.credentials  = await loadCredentials(this.azure, account, localSettings); }
+    if (tab === 'connections')  { this.state.connections  = await loadConnections(this.azure, account, localSettings); }
+    if (tab === 'certificates') { this.state.certificates = await loadCertificates(this.azure, account, localSettings); }
     if (tab === 'modules')      { this.state.modules      = await loadModules(this.azure, account, this.workspace.localModulesDir); }
     if (tab === 'runtimeEnvironments') {
-      this.state.runtimeEnvironments = await loadRuntimeEnvironments(this.azure, account);
+      this.state.runtimeEnvironments = await loadRuntimeEnvironments(this.azure, account, this.workspace);
     }
   }
 
@@ -402,15 +685,65 @@ export class AssetsPanel implements vscode.Disposable {
     this.render();
     try {
       let prefill: Record<string, unknown>;
-      if (tab === 'variables')    { prefill = await getVariableEditPrefill(this.azure, account, name); }
-      else if (tab === 'credentials') { prefill = await getCredentialEditPrefill(this.azure, account, name); }
-      else if (tab === 'connections') { prefill = await getConnectionEditPrefill(this.azure, account, name); }
-      else                        { prefill = await getCertificateEditPrefill(this.azure, account, name); }
+      const source = this.assetSourceForName(tab, name);
+      if (source?.inLocal && !source.inAzure) {
+        prefill = this.getLocalEditPrefill(tab, name);
+      } else {
+        try {
+          if (tab === 'variables')    { prefill = await getVariableEditPrefill(this.azure, account, name); }
+          else if (tab === 'credentials') { prefill = await getCredentialEditPrefill(this.azure, account, name); }
+          else if (tab === 'connections') { prefill = await getConnectionEditPrefill(this.azure, account, name); }
+          else                        { prefill = await getCertificateEditPrefill(this.azure, account, name); }
+        } catch (e) {
+          if (source?.inLocal && isAzureResourceNotFoundError(e)) {
+            prefill = this.getLocalEditPrefill(tab, name);
+          } else {
+            throw e;
+          }
+        }
+      }
       this.state.form = { open: true, mode: 'edit', tab, loading: false, editName: name, prefill };
     } catch (e) {
       this.state.form = { ...this.state.form, loading: false, error: errMsg(e) };
     }
     this.render();
+  }
+
+  private getLocalEditPrefill(tab: AssetTab, name: string): Record<string, unknown> {
+    const settings = this.workspace.readLocalSettings(this.state.account.name);
+    if (tab === 'variables') {
+      const value = settings.Assets.Variables[name];
+      return { name, value: typeof value === 'string' ? value : '', type: 'String', isEncrypted: false, description: '' };
+    }
+    if (tab === 'credentials') {
+      const credential = settings.Assets.Credentials[name];
+      if (!credential) { throw new Error(`Local credential "${name}" was not found.`); }
+      return { name, userName: credential.Username ?? '', password: '', description: '' };
+    }
+    if (tab === 'connections') {
+      const connection = settings.Assets.Connections[name];
+      if (!connection) { throw new Error(`Local connection "${name}" was not found.`); }
+      const fieldValues = Object.fromEntries(
+        Object.entries(connection).filter(([key]) => key !== CONNECTION_TYPE_KEY && key !== CONNECTION_DESCRIPTION_KEY)
+      );
+      return {
+        name,
+        connectionType: connection[CONNECTION_TYPE_KEY] ?? '',
+        description: connection[CONNECTION_DESCRIPTION_KEY] ?? '',
+        fieldValues,
+      };
+    }
+    if (tab === 'certificates') {
+      const certificate = settings.Assets.Certificates[name];
+      if (!certificate) { throw new Error(`Local certificate "${name}" was not found.`); }
+      return {
+        name,
+        base64Value: certificate[CERTIFICATE_BASE64_KEY] ?? '',
+        isExportable: certificate[CERTIFICATE_EXPORTABLE_KEY] === 'true',
+        description: certificate[CERTIFICATE_DESCRIPTION_KEY] ?? '',
+      };
+    }
+    throw new Error(`Editing ${tab} is not supported here.`);
   }
 
   // ── Submit helper ─────────────────────────────────────────────────────────
@@ -449,14 +782,34 @@ export class AssetsPanel implements vscode.Disposable {
     );
     if (confirmed !== 'Delete') { return; }
 
+    let deletedRuntimeFromAzure = false;
     for (const name of names) {
       try {
-        if (tab === 'variables')    { await deleteVariable(this.azure, account, name); }
-        if (tab === 'credentials')  { await deleteCredential(this.azure, account, name); }
-        if (tab === 'connections')  { await deleteConnection(this.azure, account, name); }
-        if (tab === 'certificates') { await deleteCertificate(this.azure, account, name); }
+        if (tab === 'variables') {
+          const item = this.state.variables.items.find(v => v.name.toLowerCase() === name.toLowerCase());
+          if (item?.inAzure || !item?.inLocal) { await deleteVariable(this.azure, account, name); }
+        }
+        if (tab === 'credentials') {
+          const item = this.state.credentials.items.find(c => c.name.toLowerCase() === name.toLowerCase());
+          if (item?.inAzure || !item?.inLocal) { await deleteCredential(this.azure, account, name); }
+        }
+        if (tab === 'connections') {
+          const item = this.state.connections.items.find(c => c.name.toLowerCase() === name.toLowerCase());
+          if (item?.inAzure || !item?.inLocal) { await deleteConnection(this.azure, account, name); }
+        }
+        if (tab === 'certificates') {
+          const item = this.state.certificates.items.find(c => c.name.toLowerCase() === name.toLowerCase());
+          if (item?.inAzure || !item?.inLocal) { await deleteCertificate(this.azure, account, name); }
+        }
         if (tab === 'runtimeEnvironments') {
-          await this.azure.deleteRuntimeEnvironment(account.subscriptionId, account.resourceGroupName, account.name, name);
+          const item = this.state.runtimeEnvironments.items.find(env => env.name.toLowerCase() === name.toLowerCase());
+          if (item?.inAzure || !item?.inLocal) {
+            await this.azure.deleteRuntimeEnvironment(account.subscriptionId, account.resourceGroupName, account.name, name);
+            deletedRuntimeFromAzure = true;
+          }
+          if (item?.inLocal) {
+            removeLocalRuntimeEnvironment(this.workspace, account.name, name);
+          }
         }
         if (tab === 'variables' || tab === 'credentials' || tab === 'connections' || tab === 'certificates') {
           const settings = this.workspace.readLocalSettings(account.name);
@@ -472,8 +825,107 @@ export class AssetsPanel implements vscode.Disposable {
         void vscode.window.showErrorMessage(`Failed to delete ${noun} "${name}": ${errMsg(e)}`);
       }
     }
+    if (tab === 'runtimeEnvironments' && deletedRuntimeFromAzure) {
+      await this.cicd?.refreshRuntimeEnvironmentsManifest(account.name);
+    }
     await this.reloadTab(tab);
     this.render();
+  }
+
+  private async syncTabToAzure(tab: AssetTab, runtimeEnvironment?: string): Promise<void> {
+    const { account } = this.state;
+    const settings = this.workspace.readLocalSettings(account.name);
+    const failures: string[] = [];
+    let pushed = 0;
+
+    const recordFailure = (name: string, e: unknown) => {
+      const message = `${name}: ${errMsg(e)}`;
+      failures.push(message);
+      this.outputChannel.appendLine(`[assets] Failed to sync ${tab} item "${name}" to Azure: ${errMsg(e)}`);
+    };
+
+    if (tab === 'variables') {
+      for (const [name, value] of Object.entries(settings.Assets.Variables)) {
+        try {
+          await this.azure.createOrUpdateVariable(account.subscriptionId, account.resourceGroupName, account.name, name, String(value ?? ''), false);
+          pushed++;
+        } catch (e) { recordFailure(name, e); }
+      }
+    } else if (tab === 'credentials') {
+      for (const [name, credential] of Object.entries(settings.Assets.Credentials)) {
+        try {
+          await this.azure.createOrUpdateCredential(
+            account.subscriptionId, account.resourceGroupName, account.name,
+            name, credential.Username ?? '', credential.Password ?? ''
+          );
+          pushed++;
+        } catch (e) { recordFailure(name, e); }
+      }
+    } else if (tab === 'connections') {
+      for (const [name, connection] of Object.entries(settings.Assets.Connections)) {
+        const fieldValues = Object.fromEntries(
+          Object.entries(connection).filter(([key]) => key !== CONNECTION_TYPE_KEY && key !== CONNECTION_DESCRIPTION_KEY)
+        );
+        try {
+          await this.azure.createOrUpdateConnection(
+            account.subscriptionId, account.resourceGroupName, account.name,
+            name, connection[CONNECTION_TYPE_KEY] ?? '', fieldValues, connection[CONNECTION_DESCRIPTION_KEY]
+          );
+          pushed++;
+        } catch (e) { recordFailure(name, e); }
+      }
+    } else if (tab === 'certificates') {
+      for (const [name, certificate] of Object.entries(settings.Assets.Certificates)) {
+        try {
+          const base64Value = certificate[CERTIFICATE_BASE64_KEY] ?? '';
+          if (!base64Value.trim()) { throw new Error('Local certificate has no base64 value.'); }
+          await this.azure.createOrUpdateCertificate(
+            account.subscriptionId, account.resourceGroupName, account.name,
+            name, base64Value, certificate[CERTIFICATE_EXPORTABLE_KEY] === 'true',
+            certificate[CERTIFICATE_DESCRIPTION_KEY], certificate[CERTIFICATE_PASSWORD_KEY] || undefined
+          );
+          pushed++;
+        } catch (e) { recordFailure(name, e); }
+      }
+    } else if (tab === 'runtimeEnvironments') {
+      const localItems = this.state.runtimeEnvironments.items.filter(item => item.inLocal);
+      for (const item of localItems) {
+        try {
+          await this.azure.createRuntimeEnvironment(account.subscriptionId, account.resourceGroupName, account.name, {
+            name: item.name,
+            location: account.location,
+            language: item.language ?? 'PowerShell',
+            version: item.version ?? '7.6',
+            description: item.description,
+            defaultPackages: item.defaultPackages,
+          });
+          pushed++;
+        } catch (e) { recordFailure(item.name, e); }
+      }
+      if (pushed > 0) { await this.cicd?.refreshRuntimeEnvironmentsManifest(account.name); }
+    } else if (tab === 'modules') {
+      const localModules = this.state.modules.items.filter(item => item.inLocal);
+      for (const item of localModules) {
+        try {
+          await executeDeployModuleToAzure(
+            { moduleName: item.name, runtimeEnvironment },
+            this.auth, this.azure, this.workspace, this.outputChannel, this.cicd
+          );
+          pushed++;
+        } catch (e) { recordFailure(item.name, e); }
+      }
+    }
+
+    await this.reloadTab(tab);
+    this.render();
+
+    const noun = tab === 'runtimeEnvironments' ? 'runtime environment' : tab.slice(0, -1);
+    if (failures.length > 0) {
+      const detail = failures.slice(0, 3).join('; ');
+      void vscode.window.showWarningMessage(`Synced ${pushed} ${noun}(s) to Azure. ${failures.length} failed: ${detail}`);
+      return;
+    }
+    void vscode.window.showInformationMessage(`Synced ${pushed} ${noun}(s) to Azure.`);
   }
 
   // ── Export ────────────────────────────────────────────────────────────────
@@ -639,7 +1091,7 @@ function renderHtml(state: AssetsPanelState): string {
     if (t === 'credentials')  { content = renderCredentialsPane(state.credentials); }
     if (t === 'connections')  { content = renderConnectionsPane(state.connections); }
     if (t === 'certificates') { content = renderCertificatesPane(state.certificates); }
-    if (t === 'modules')      { content = renderModulesPane(state.modules); }
+    if (t === 'modules')      { content = renderModulesPane(state.modules, state.runtimeEnvironments.items); }
     if (t === 'runtimeEnvironments') { content = renderRuntimeEnvironmentsPane(state.runtimeEnvironments); }
     return `<div class="tab-pane" id="pane-${t}"${t !== activeTab ? ' style="display:none"' : ''}>${content}</div>`;
   }).join('');
@@ -735,6 +1187,8 @@ function renderHtml(state: AssetsPanelState): string {
   .form-hint { font-size: 11px; color: var(--muted); }
   .form-check-row { display: flex; align-items: center; gap: 8px; }
   .form-check-row input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--accent); }
+  .form-label-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .btn-small { padding: 2px 8px; font-size: 11px; }
   .form-error { color: var(--danger); font-size: 12px; padding: 8px 10px; background: color-mix(in srgb, var(--danger) 12%, transparent); border-radius: 3px; border: 1px solid color-mix(in srgb, var(--danger) 30%, transparent); }
   .form-footer { display: flex; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--border); flex-shrink: 0; }
   .form-footer .btn { flex: 1; justify-content: center; }
@@ -744,11 +1198,11 @@ function renderHtml(state: AssetsPanelState): string {
   .field-row-btn:hover { color: var(--danger); }
   .add-field-btn { background: none; border: 1px dashed var(--border); color: var(--muted); padding: 4px 10px; border-radius: 3px; font: inherit; font-size: 12px; cursor: pointer; margin-top: 2px; }
   .add-field-btn:hover { background: var(--hover); color: var(--fg); }
-  .cols-vars  { grid-template-columns: 28px 2fr 2.5fr 90px 1.5fr; }
-  .cols-creds { grid-template-columns: 28px 2.5fr 2fr 1.5fr; }
-  .cols-conns { grid-template-columns: 28px 2.5fr 2fr 1.5fr; }
-  .cols-certs { grid-template-columns: 28px 2fr 2fr 1.5fr 80px 1.5fr; }
-  .cols-runtimes { grid-template-columns: 28px 2fr 1.4fr 2.4fr 1.1fr; }
+  .cols-vars  { grid-template-columns: 28px 1.8fr 2.1fr 90px 1.1fr 1.4fr; }
+  .cols-creds { grid-template-columns: 28px 2.2fr 1.8fr 1.1fr 1.4fr; }
+  .cols-conns { grid-template-columns: 28px 2.2fr 1.8fr 1.1fr 1.4fr; }
+  .cols-certs { grid-template-columns: 28px 1.7fr 1.7fr 1.3fr 80px 1.1fr 1.3fr; }
+  .cols-runtimes { grid-template-columns: 28px 1.8fr 1.2fr 2.2fr 1.15fr 1fr; }
   ${MODULES_CSS}
 </style>
 </head>
@@ -811,6 +1265,7 @@ ${formHtml}
       });
     });
     document.getElementById('btn-new-' + tab)?.addEventListener('click', () => vscode.postMessage({ type: 'showNewForm', tab }));
+    document.getElementById('btn-sync-' + tab)?.addEventListener('click', () => vscode.postMessage({ type: 'syncTab', tab }));
     document.getElementById('btn-delete-' + tab)?.addEventListener('click', () => {
       const names = Array.from(document.querySelectorAll('#pane-' + tab + ' .row-cb:checked')).map(cb => cb.value);
       if (names.length) vscode.postMessage({ type: 'deleteSelected', tab, names });
@@ -889,7 +1344,7 @@ function renderForm(state: AssetsPanelState): string {
       body = renderCertificatesFormBody(p, isEdit);
       submitBtn = renderCertificatesSubmitButton(isEdit);
     } else if (form.tab === 'runtimeEnvironments') {
-      body = renderRuntimeEnvironmentsFormBody(p);
+      body = renderRuntimeEnvironmentsFormBody(p, state.runtimeEnvironments.items);
       submitBtn = renderRuntimeEnvironmentsSubmitButton();
     }
   }

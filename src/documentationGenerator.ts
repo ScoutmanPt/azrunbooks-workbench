@@ -13,7 +13,7 @@ interface AccountDocData {
   credentials: Array<{ name: string; userName: string | undefined; description: string | undefined }>;
   connections: Array<{ name: string; connectionType: string | undefined; description: string | undefined }>;
   certificates: Array<{ name: string; thumbprint: string | undefined; expiryTime: string | undefined; description: string | undefined; isExportable: boolean }>;
-  modules: Array<{ name: string; version: string; provisioningState: string }>;
+  modules: Array<{ name: string; version: string; provisioningState: string; isGlobal: boolean }>;
   schedules: AutomationSchedule[];
   jobSchedules: JobScheduleLink[];
   runtimeEnvironments: RuntimeEnvironmentSummary[];
@@ -176,16 +176,27 @@ export class DocumentationGenerator {
     lines.push('');
 
     // ── Modules ──────────────────────────────────────────────────────────────
+    // Azure ships every Automation Account with a set of global/built-in modules
+    // (Az.Accounts, Orchestrator.AssetManagement.Cmdlets, ...). Listing those next to
+    // modules the workspace actually manages made this section noisy and misleading —
+    // it read as if they had all been deliberately installed. Only custom modules are
+    // listed here; built-in ones are called out with a count instead.
+    const customModules = d.modules.filter(m => !m.isGlobal);
+    const globalModuleCount = d.modules.length - customModules.length;
     lines.push('## Modules');
     lines.push('');
-    if (d.modules.length === 0) {
-      lines.push('_No modules found._');
+    if (customModules.length === 0) {
+      lines.push('_No custom modules found._');
     } else {
       lines.push('| Name | Version | State |');
       lines.push('|------|---------|-------|');
-      for (const m of sortBy(d.modules, x => x.name)) {
+      for (const m of sortBy(customModules, x => x.name)) {
         lines.push(`| \`${esc(m.name)}\` | ${esc(m.version)} | ${esc(m.provisioningState)} |`);
       }
+    }
+    if (globalModuleCount > 0) {
+      lines.push('');
+      lines.push(`_${globalModuleCount} built-in Azure module(s) not shown (ship by default with every Automation Account)._`);
     }
     lines.push('');
 
@@ -695,9 +706,15 @@ export class DocumentationGenerator {
 </table></div>`;
   }
 
-  private htmlModules(modules: Array<{ name: string; version: string; provisioningState: string }>): string {
-    if (modules.length === 0) { return '<p class="empty">No modules found.</p>'; }
-    const rows = sortBy(modules, x => x.name).map(m => `<tr>
+  private htmlModules(modules: Array<{ name: string; version: string; provisioningState: string; isGlobal: boolean }>): string {
+    // See the markdown builder's Modules section for why global/built-in modules are excluded.
+    const customModules = modules.filter(m => !m.isGlobal);
+    const globalModuleCount = modules.length - customModules.length;
+    const note = globalModuleCount > 0
+      ? `<p class="empty">${globalModuleCount} built-in Azure module(s) not shown (ship by default with every Automation Account).</p>`
+      : '';
+    if (customModules.length === 0) { return `<p class="empty">No custom modules found.</p>${note}`; }
+    const rows = sortBy(customModules, x => x.name).map(m => `<tr>
     <td><code>${h(m.name)}</code></td>
     <td>${h(m.version)}</td>
     <td>${h(m.provisioningState)}</td>
@@ -705,7 +722,7 @@ export class DocumentationGenerator {
     return `<div class="table-wrap"><table>
   <thead><tr><th>Name</th><th>Version</th><th>State</th></tr></thead>
   <tbody>${rows}</tbody>
-</table></div>`;
+</table></div>${note}`;
   }
 
   private htmlVariables(variables: Array<{ name: string; value: string | undefined; type: string; isEncrypted: boolean; description?: string }>): string {

@@ -1,17 +1,36 @@
 import type { AzureAutomationAccount, AzureService } from './azureService';
 import type { ConnectionItem, ConnectionFormData, TabState } from './assetsShared';
-import { esc, csvEsc, errMsg, renderTabToolbar } from './assetsShared';
+import { esc, csvEsc, errMsg, isAzureResourceNotFoundError, renderCreateTargetField, renderTabToolbar } from './assetsShared';
+import { CONNECTION_DESCRIPTION_KEY, CONNECTION_TYPE_KEY } from './assetHelpers';
+import type { LocalSettings } from './workspaceManager';
 
 // ── Data loading ──────────────────────────────────────────────────────────────
 
 export async function loadConnections(
   azure: AzureService,
-  account: AzureAutomationAccount
+  account: AzureAutomationAccount,
+  localSettings?: LocalSettings
 ): Promise<TabState<ConnectionItem>> {
+  const localItems = Object.entries(localSettings?.Assets.Connections ?? {}).map(([name, value]) => ({
+    name,
+    connectionType: value[CONNECTION_TYPE_KEY],
+    description: value[CONNECTION_DESCRIPTION_KEY],
+    source: 'local' as const,
+    inLocal: true,
+    inAzure: false,
+  }));
   try {
     const raw = await azure.listConnections(account.subscriptionId, account.resourceGroupName, account.name);
-    return { items: raw.map(c => ({ name: c.name, connectionType: c.connectionType, description: c.description })), loading: false };
+    const localNames = new Set(localItems.map(item => item.name.toLowerCase()));
+    const merged = new Map<string, ConnectionItem>();
+    for (const item of localItems) { merged.set(item.name.toLowerCase(), item); }
+    for (const c of raw) {
+      const inLocal = localNames.has(c.name.toLowerCase());
+      merged.set(c.name.toLowerCase(), { name: c.name, connectionType: c.connectionType, description: c.description, source: inLocal ? 'both' : 'azure', inLocal, inAzure: true });
+    }
+    return { items: [...merged.values()].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })), loading: false };
   } catch (e) {
+    if (localItems.length > 0 || isAzureResourceNotFoundError(e)) { return { items: localItems, loading: false }; }
     return { items: [], loading: false, error: errMsg(e) };
   }
 }
@@ -68,16 +87,24 @@ export function renderConnectionsPane(tabState: TabState<ConnectionItem>): strin
       <span><input type="checkbox" id="sel-all-connections" title="Select all" /></span>
       <span class="cell">Name</span>
       <span class="cell">Connection Type</span>
+      <span class="cell">Source</span>
       <span class="cell">Description</span>
     </div>`;
 
   const rows = tabState.items.map(c => {
-    const search = [c.name, c.connectionType ?? '', c.description ?? ''].join(' ').toLowerCase();
+    const source = c.source ?? (c.inLocal && c.inAzure ? 'both' : c.inLocal ? 'local' : 'azure');
+    const sourceBadge = source === 'local'
+      ? '<span class="cell-tag mod-local">Local only</span>'
+      : source === 'both'
+        ? '<span class="cell-tag mod-both">Local + Azure</span>'
+        : '<span class="cell-tag mod-azure">Azure</span>';
+    const search = [c.name, c.connectionType ?? '', c.description ?? '', source].join(' ').toLowerCase();
     return `
       <div class="grid-row cols-conns" data-tab="connections" data-name="${esc(c.name)}" data-search="${esc(search)}">
         <span class="cb-col"><input type="checkbox" class="row-cb" value="${esc(c.name)}" /></span>
         <span class="cell cell-name">${esc(c.name)}</span>
         <span class="cell"><span class="cell-tag">${esc(c.connectionType ?? 'Unknown')}</span></span>
+        <span class="cell">${sourceBadge}</span>
         <span class="cell cell-muted">${esc(c.description ?? '')}</span>
       </div>`;
   }).join('');
@@ -97,6 +124,7 @@ export function renderConnectionsFormBody(prefill: Record<string, unknown>, isEd
   const name     = esc(String(prefill['name']           ?? ''));
   const connType = esc(String(prefill['connectionType'] ?? ''));
   const desc     = esc(String(prefill['description']    ?? ''));
+  const target   = String(prefill['target']             ?? 'auto');
 
   // Normalise field values into a Record regardless of source (Azure API object vs error-restore arrays)
   let fieldVals: Record<string, string> = {};
@@ -161,6 +189,7 @@ export function renderConnectionsFormBody(prefill: Record<string, unknown>, isEd
       <label class="form-label">Description</label>
       <input class="form-input" id="f-description" type="text" value="${desc}" placeholder="Optional description" />
     </div>
+    ${isEdit ? '' : renderCreateTargetField(target)}
     ${isEdit ? genericFieldRows : `<div id="typed-fields-wrapper">${typedFieldSections}</div>`}`;
 }
 
@@ -221,6 +250,7 @@ export const CONNECTIONS_FORM_SCRIPT = `
         description:    document.getElementById('f-description')?.value || '',
         fieldKeys,
         fieldValues,
+        target:         document.getElementById('f-target')?.value      || 'auto',
       }});
     });
   })();`;

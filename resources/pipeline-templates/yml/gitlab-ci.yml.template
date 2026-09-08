@@ -13,20 +13,36 @@
 #        AZURE_TENANT_ID   — Azure AD tenant ID
 #        SUBSCRIPTION_ID   — Azure subscription ID
 #      (no secret or certificate needed)
+#
+#   3. (Optional) To deploy Automation Assets (variables/credentials/connections),
+#      upload the contents of your local.settings.json as a GitLab CI/CD
+#      "Secure File" named exactly: settings.json
+#        Settings → CI/CD → Secure Files → Upload File
+#      The pipeline auto-downloads it into ./.secure_files/settings.json and
+#      passes it to deploy-assets.ps1. If no secure file is uploaded, the
+#      assets step is skipped gracefully (as before).
 
 stages:
   - deploy
 
 deploy_automation:
   stage: deploy
-  image: mcr.microsoft.com/azure-cli:latest
+  # Ubuntu-based PowerShell image; the Azure CLI is installed in before_script.
+  # (mcr.microsoft.com/azure-cli has no apt/pwsh, so the reverse is not possible.)
+  image: mcr.microsoft.com/powershell:latest
   id_tokens:
     AZURE_OIDC_TOKEN:
       aud: api://AzureADTokenExchange
   before_script:
-    - apt-get update -qq && apt-get install -y -qq powershell
+    - apt-get update -qq && apt-get install -y -qq curl ca-certificates
+    - curl -sL https://aka.ms/InstallAzureCLIDeb | bash
     - az login --service-principal --username "$AZURE_CLIENT_ID" --tenant "$AZURE_TENANT_ID" --federated-token "$AZURE_OIDC_TOKEN"
     - az account set --subscription "$SUBSCRIPTION_ID"
+    # Downloads any file uploaded under Settings → CI/CD → Secure Files into
+    # ./.secure_files/. No-op (does not fail the job) when none are configured.
+    - curl --silent --location --output download-secure-files "https://gitlab.com/gitlab-org/incubation-engineering/mobile-devops/download-secure-files/-/raw/main/installer"
+    - chmod 777 download-secure-files
+    - ./download-secure-files
   rules:
     - changes:
 {{PATH_FILTERS}}

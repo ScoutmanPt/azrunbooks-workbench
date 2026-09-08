@@ -145,7 +145,6 @@ describe('WorkspaceManager (file I/O)', () => {
     assert.ok(fs.existsSync(path.join(tmpDir, '.settings', 'mocks', 'pipelines', 'automation-assets.bicep')));
     assert.ok(fs.existsSync(path.join(tmpDir, '.settings', 'mocks', 'pipelines', 'automation-modules.bicep')));
     assert.ok(fs.existsSync(path.join(tmpDir, '.settings', 'mocks', 'pipelines', 'modules.manifest.json.template')));
-    assert.ok(fs.existsSync(path.join(tmpDir, '.settings', 'mocks', 'pipelines', 'certificates.manifest.json.template')));
     assert.ok(fs.existsSync(path.join(tmpDir, '.settings', 'mocks', 'pipelines', 'scripts', 'deploy-runbooks.ps1')));
     assert.ok(fs.existsSync(path.join(tmpDir, '.settings', 'mocks', 'pipelines', 'scripts', 'deploy-assets.ps1')));
     assert.ok(fs.existsSync(path.join(tmpDir, '.settings', 'mocks', 'pipelines', 'scripts', 'deploy-modules.ps1')));

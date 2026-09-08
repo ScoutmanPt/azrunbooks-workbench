@@ -32,7 +32,38 @@ describe('folderDecorationProvider', () => {
 
     assert.ok(decoration);
     assert.equal(decoration?.badge, '72');
-    assert.equal(decoration?.tooltip, 'PowerShell 7.2');
+    assert.equal(decoration?.tooltip, 'PowerShell 7.2 · Classic execution');
+  });
+
+  it('shows the execution environment version as the badge when linked', () => {
+    workspace.writeRunbookFile('acct-1', 'EnvRunbook', 'PowerShell72', 'Write-Host "hi"');
+    workspace.setRunbookMeta('acct-1', 'EnvRunbook', 'PowerShell72', 'MyCustomEnv', '7.4');
+    const provider = new RunbookRuntimeDecorationProvider(workspace);
+
+    const decoration = provider.provideFileDecoration(vscode.Uri.file(path.join(workspace.accountDirForAccount('acct-1'), 'EnvRunbook.ps1')));
+
+    assert.equal(decoration?.badge, '74');
+    assert.equal(decoration?.tooltip, 'Execution Environment linked · MyCustomEnv (7.4) · PowerShell 7.2');
+  });
+
+  it('derives the environment badge from the environment name when no version is stored', () => {
+    workspace.writeRunbookFile('acct-1', 'NamedEnvRunbook', 'PowerShell72', 'Write-Host "hi"');
+    workspace.setRunbookMeta('acct-1', 'NamedEnvRunbook', 'PowerShell72', 'PowerShell-7.4');
+    const provider = new RunbookRuntimeDecorationProvider(workspace);
+
+    const decoration = provider.provideFileDecoration(vscode.Uri.file(path.join(workspace.accountDirForAccount('acct-1'), 'NamedEnvRunbook.ps1')));
+
+    assert.equal(decoration?.badge, '74');
+  });
+
+  it('falls back to the generic E badge when no version can be derived', () => {
+    workspace.writeRunbookFile('acct-1', 'OpaqueEnvRunbook', 'PowerShell72', 'Write-Host "hi"');
+    workspace.setRunbookMeta('acct-1', 'OpaqueEnvRunbook', 'PowerShell72', 'MyCustomEnv');
+    const provider = new RunbookRuntimeDecorationProvider(workspace);
+
+    const decoration = provider.provideFileDecoration(vscode.Uri.file(path.join(workspace.accountDirForAccount('acct-1'), 'OpaqueEnvRunbook.ps1')));
+
+    assert.equal(decoration?.badge, 'E');
   });
 
   it('adds account folder tooltip with account, resource group, location, and subscription', () => {

@@ -33,14 +33,14 @@ export function activate(context: vscode.ExtensionContext): void {
   const runtimeDecorations       = new RunbookRuntimeDecorationProvider(workspace);
   const iconTheme                = new IconThemeManager(context.extensionPath, workspace, colorRegistry);
   iconTheme.update();
-  const commands                 = new RunbookCommands(azure, workspace, outputChannel);
   const runbookSessionsView      = new RunbookSessionsViewProvider(context.extensionUri);
   const jobsPanel                = new JobsPanel(context.extensionUri, azure, outputChannel);
-  const schedulesPanel           = new SchedulesPanel(context.extensionUri, azure, outputChannel);
   const runner                   = new LocalRunner(workspace, outputChannel, runbookSessionsView, context.extensionPath, context.extension.packageJSON.version as string);
-  const assetsPanel              = new AssetsPanel(context.extensionUri, azure, outputChannel, auth, runner, workspace);
-  const appPermissionsPanel      = new AppPermissionsPanel(context.extensionUri, azure, auth, outputChannel, workspace);
   const cicd                     = new CiCdGenerator(workspace, outputChannel, azure, context.extensionPath, context.extension.packageJSON.version as string);
+  const commands                 = new RunbookCommands(azure, workspace, outputChannel, cicd);
+  const schedulesPanel           = new SchedulesPanel(context.extensionUri, azure, outputChannel, cicd);
+  const assetsPanel              = new AssetsPanel(context.extensionUri, azure, outputChannel, auth, runner, workspace, cicd);
+  const appPermissionsPanel      = new AppPermissionsPanel(context.extensionUri, azure, auth, outputChannel, workspace);
   const docgen                   = new DocumentationGenerator(workspace, azure, outputChannel, context.extensionPath, context.extension.packageJSON.version as string);
   const workspaceRunbooksProvider = new WorkspaceRunbooksTreeProvider(
     workspace,
@@ -49,7 +49,7 @@ export function activate(context: vscode.ExtensionContext): void {
   );
   const workspaceProtection      = registerWorkspaceProtection(workspace);
 
-  // Seed AuthManager with the PnP app ID so Graph device-code flow can use it.
+  // Seed AuthManager with the PnP app ID so Graph auth (VSCODE_CLIENT_ID) can use it.
   auth.setPnpAppId(workspace.getGlobalPnPAppId());
 
   // ── Tree views ───────────────────────────────────────────────────────────
@@ -123,7 +123,7 @@ export function activate(context: vscode.ExtensionContext): void {
     ...registerRbCommands({
       auth, azure, workspace, outputChannel,
       treeProvider, workspaceRunbooksProvider,
-      folderDecorations, iconTheme, workspaceProtection,
+      folderDecorations, runtimeDecorations, iconTheme, workspaceProtection,
       commands, runner, cicd, docgen, jobsPanel, schedulesPanel, assetsPanel, appPermissionsPanel,
     }),
   );

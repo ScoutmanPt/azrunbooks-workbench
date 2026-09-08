@@ -34,6 +34,14 @@ if ($schedules.Count -eq 0) {
   exit 0
 }
 
+# Safely reads an optional JSON property without tripping Set-StrictMode
+# PropertyNotFoundStrict errors when the key is absent from the object.
+function Get-JsonProp {
+  param($Object, [string]$Name)
+  $prop = $Object.PSObject.Properties[$Name]
+  if ($prop) { return $prop.Value } else { return $null }
+}
+
 $baseUrl = "https://management.azure.com/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup" +
            "/providers/Microsoft.Automation/automationAccounts/$AccountName"
 $apiVer  = 'api-version=2023-11-01'
@@ -44,24 +52,32 @@ foreach ($sched in $schedules) {
   Write-Host "-> Schedule: $($sched.name) [$($sched.frequency)]"
 
   # Advance startTime into the future if it has already passed
-  $startTime = [DateTimeOffset]::UtcNow.AddMinutes(10)
-  if ($sched.startTime) {
-    $parsed = [DateTimeOffset]::Parse($sched.startTime, [System.Globalization.CultureInfo]::InvariantCulture)
+  $startTime    = [DateTimeOffset]::UtcNow.AddMinutes(10)
+  $schedStart   = Get-JsonProp $sched 'startTime'
+  if ($schedStart) {
+    $parsed = [DateTimeOffset]::Parse($schedStart, [System.Globalization.CultureInfo]::InvariantCulture)
     if ($parsed -gt [DateTimeOffset]::UtcNow.AddMinutes(5)) {
       $startTime = $parsed
     }
   }
 
+  $isEnabled      = Get-JsonProp $sched 'isEnabled'
+  $timeZone       = Get-JsonProp $sched 'timeZone'
+  $interval       = Get-JsonProp $sched 'interval'
+  $expiryTime     = Get-JsonProp $sched 'expiryTime'
+  $description    = Get-JsonProp $sched 'description'
+  $advancedSched  = Get-JsonProp $sched 'advancedSchedule'
+
   $props = [ordered]@{
     startTime   = $startTime.ToString('o')
     frequency   = $sched.frequency
-    isEnabled   = if ($null -ne $sched.isEnabled) { [bool]$sched.isEnabled } else { $true }
-    timeZone    = if ($sched.timeZone) { [string]$sched.timeZone } else { 'UTC' }
+    isEnabled   = if ($null -ne $isEnabled) { [bool]$isEnabled } else { $true }
+    timeZone    = if ($timeZone) { [string]$timeZone } else { 'UTC' }
   }
-  if ($sched.interval)    { $props.interval    = [int]$sched.interval }
-  if ($sched.expiryTime)  { $props.expiryTime  = [string]$sched.expiryTime }
-  if ($sched.description) { $props.description = [string]$sched.description }
-  if ($sched.advancedSchedule) { $props.advancedSchedule = $sched.advancedSchedule }
+  if ($interval)      { $props.interval         = [int]$interval }
+  if ($expiryTime)    { $props.expiryTime       = [string]$expiryTime }
+  if ($description)   { $props.description      = [string]$description }
+  if ($advancedSched) { $props.advancedSchedule = $advancedSched }
 
   $body = @{ name = $sched.name; properties = $props } | ConvertTo-Json -Depth 10 -Compress
 
@@ -90,12 +106,15 @@ if ($jobSchedules.Count -gt 0) {
     }
 
     Write-Host "-> Job schedule: $($link.runbookName) ← $($link.scheduleName)"
+    $runOn      = Get-JsonProp $link 'runOn'
+    $parameters = Get-JsonProp $link 'parameters'
+
     $linkProps = [ordered]@{
       schedule = @{ name = $link.scheduleName }
       runbook  = @{ name = $link.runbookName }
-      runOn    = if ($link.runOn) { [string]$link.runOn } else { '' }
+      runOn    = if ($runOn) { [string]$runOn } else { '' }
     }
-    if ($link.parameters) { $linkProps.parameters = $link.parameters }
+    if ($parameters) { $linkProps.parameters = $parameters }
 
     $body = @{ properties = $linkProps } | ConvertTo-Json -Depth 10 -Compress
     $linkId = [System.Guid]::NewGuid().ToString()

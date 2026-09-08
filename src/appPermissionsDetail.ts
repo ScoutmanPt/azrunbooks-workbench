@@ -2,7 +2,7 @@
  * Renders the "Configured permissions" detail view for a selected app —
  * matching the Azure portal "API permissions" page (image 1).
  */
-import type { SelectedAppState, ConfiguredPermission } from './appPermissionsShared';
+import type { SelectedAppState, ConfiguredPermission, FederatedCredential, RoleAssignmentEntry } from './appPermissionsShared';
 import { esc } from './appPermissionsShared';
 
 // ── Main render ───────────────────────────────────────────────────────────────
@@ -83,6 +83,126 @@ export function renderDetailView(app: SelectedAppState): string {
         <span class="cell cell-admin">Admin consent req.</span>
       </div>
       ${gridHtml}
+      ${renderRoleAssignmentsSection(app)}
+      ${renderFedCredsSection(app)}
+    </div>`;
+}
+
+// ── Azure role assignments section ────────────────────────────────────────────
+
+function friendlyScope(scope: string): string {
+  const rgMatch = /^\/subscriptions\/[^/]+\/resourceGroups\/([^/]+)$/i.exec(scope);
+  if (rgMatch) { return `Resource group: ${rgMatch[1]}`; }
+  if (/^\/subscriptions\/[^/]+$/i.test(scope)) { return 'Subscription'; }
+  return scope;
+}
+
+function renderRoleAssignmentsSection(app: SelectedAppState): string {
+  const body = app.roleAssignmentsLoading
+    ? '<div class="loading-state" style="padding:16px">Loading role assignments…</div>'
+    : app.roleAssignmentsError
+      ? `<div class="form-error" style="padding:8px 0">${esc(app.roleAssignmentsError)}</div>`
+      : app.roleAssignments.length === 0
+        ? '<div class="empty-state" style="padding:16px">No Azure roles are assigned to this identity in this subscription.</div>'
+        : `
+          <div class="fedcred-grid-header">
+            <span class="cell cell-action"></span>
+            <span class="cell">Role</span>
+            <span class="cell">Scope</span>
+            <span class="cell"></span>
+          </div>
+          ${app.roleAssignments.map(renderRoleAssignmentRow).join('')}`;
+
+  return `
+    <div class="fedcred-section">
+      <div class="detail-toolbar" style="padding:14px 0 10px">
+        <div class="detail-toolbar-title">Azure role assignments (${app.roleAssignmentsLoading ? '…' : app.roleAssignments.length})</div>
+      </div>
+      <div class="perm-description" style="padding:0 0 12px">
+        Azure RBAC roles this identity holds in the automation account's subscription.
+        Use "+ Add a permission" → Azure Roles (RBAC) to assign more.
+      </div>
+      ${body}
+    </div>`;
+}
+
+function renderRoleAssignmentRow(a: RoleAssignmentEntry): string {
+  const privilegedBadge = a.privileged
+    ? '<span class="perm-admin-badge" style="margin-left:6px">Privileged</span>'
+    : '';
+  return `
+    <div class="fedcred-row">
+      <span class="cell cell-action">
+        <button class="btn-icon-danger" data-remove-roleassignment="${esc(a.id)}" title="Remove role assignment">&#128465;</button>
+      </span>
+      <span class="cell perm-name" title="${esc(a.roleName)}">${esc(a.roleName)}${privilegedBadge}</span>
+      <span class="cell perm-desc" title="${esc(a.scope)}">${esc(friendlyScope(a.scope))}</span>
+      <span class="cell"></span>
+    </div>`;
+}
+
+// ── Federated credentials section ─────────────────────────────────────────────
+
+function renderFedCredsSection(app: SelectedAppState): string {
+  // Federated credentials live on the app registration — explain instead of
+  // silently hiding when the selection has none (e.g. managed identities).
+  const hasRegistration = app.kind === 'application' || Boolean(app.linkedAppObjectId);
+  if (!hasRegistration) {
+    const isManagedIdentity = app.servicePrincipalType === 'ManagedIdentity';
+    const reason = isManagedIdentity
+      ? 'Managed identities do not have one — to let a CI pipeline (GitLab, GitHub Actions) sign in without secrets, ' +
+        'add the credential to the app registration the pipeline authenticates with instead. ' +
+        'Search for it and pick the row with the App Registration badge.'
+      : 'No app registration for this service principal was found in this tenant.';
+    return `
+      <div class="fedcred-section">
+        <div class="detail-toolbar" style="padding:14px 0 10px">
+          <div class="detail-toolbar-title">Federated credentials</div>
+        </div>
+        <div class="perm-description" style="padding:0 0 12px">
+          Federated credentials are configured on an app registration. ${esc(reason)}
+        </div>
+      </div>`;
+  }
+
+  const body = app.fedCredsLoading
+    ? '<div class="loading-state" style="padding:16px">Loading federated credentials…</div>'
+    : app.fedCredsError
+      ? `<div class="form-error" style="padding:8px 0">${esc(app.fedCredsError)}</div>`
+      : app.fedCreds.length === 0
+        ? '<div class="empty-state" style="padding:16px">No federated credentials configured.</div>'
+        : `
+          <div class="fedcred-grid-header">
+            <span class="cell cell-action"></span>
+            <span class="cell">Name</span>
+            <span class="cell">Issuer</span>
+            <span class="cell">Subject</span>
+          </div>
+          ${app.fedCreds.map(renderFedCredRow).join('')}`;
+
+  return `
+    <div class="fedcred-section">
+      <div class="detail-toolbar" style="padding:14px 0 10px">
+        <div class="detail-toolbar-title">Federated credentials (${app.fedCredsLoading ? '…' : app.fedCreds.length})</div>
+        <button class="btn btn-primary" id="btn-add-fedcred">+ Add credential</button>
+      </div>
+      <div class="perm-description" style="padding:0 0 12px">
+        Tokens issued by these external identity providers (e.g. GitLab CI, GitHub Actions)
+        can sign in as this application — no client secret needed.
+      </div>
+      ${body}
+    </div>`;
+}
+
+function renderFedCredRow(c: FederatedCredential): string {
+  return `
+    <div class="fedcred-row">
+      <span class="cell cell-action">
+        <button class="btn-icon-danger" data-remove-fedcred="${esc(c.id)}" data-fedcred-name="${esc(c.name)}" title="Delete federated credential">&#128465;</button>
+      </span>
+      <span class="cell perm-name" title="${esc(c.name)}">${esc(c.name)}</span>
+      <span class="cell perm-desc" title="${esc(c.issuer)}">${esc(c.issuer)}</span>
+      <span class="cell perm-desc" title="${esc(c.subject)}">${esc(c.subject)}</span>
     </div>`;
 }
 
@@ -186,7 +306,19 @@ export const DETAIL_SCRIPT = `
         permissionId:  btn.getAttribute('data-remove-id'),
       });
     }
-  });`;
+    const fedBtn = e.target.closest('[data-remove-fedcred]');
+    if (fedBtn) {
+      vscode.postMessage({ type: 'removeFedCred', id: fedBtn.getAttribute('data-remove-fedcred') });
+    }
+    const roleBtn = e.target.closest('[data-remove-roleassignment]');
+    if (roleBtn) {
+      vscode.postMessage({ type: 'removeRoleAssignment', id: roleBtn.getAttribute('data-remove-roleassignment') });
+    }
+  });
+
+  document.getElementById('btn-add-fedcred')?.addEventListener('click', () =>
+    vscode.postMessage({ type: 'addFedCred' })
+  );`;
 
 // ── CSS specific to detail view ───────────────────────────────────────────────
 
@@ -212,4 +344,9 @@ export const DETAIL_CSS = `
   .cell-admin { font-size:12px; color:var(--muted); padding-top:1px; }
   .cell-action { display:flex; justify-content:flex-end; }
   .btn-icon-danger { background:none; border:none; cursor:pointer; color:var(--muted); font-size:15px; padding:2px 6px; border-radius:3px; }
-  .btn-icon-danger:hover { color:var(--danger); }`;
+  .btn-icon-danger:hover { color:var(--danger); }
+  .fedcred-section { margin-top:24px; border-top:1px solid var(--border); }
+  .fedcred-grid-header { display:grid; grid-template-columns:44px 1fr 1fr 2fr; border-bottom:1px solid var(--border); font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); min-height:34px; align-items:center; column-gap:16px; }
+  .fedcred-row { display:grid; grid-template-columns:44px 1fr 1fr 2fr; align-items:center; min-height:40px; border-bottom:1px solid var(--border); padding:6px 0; column-gap:16px; }
+  .fedcred-row:hover { background:var(--hover); }
+  .fedcred-row .cell { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }`;

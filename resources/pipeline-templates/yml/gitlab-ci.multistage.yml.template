@@ -1,0 +1,93 @@
+#
+# Azure OIDC (Workload Identity Federation) — one-time setup required:
+#
+#   1. In Azure Portal → App Registration / Service Principal → Certificates & secrets
+#      → Federated credentials → Add credential:
+#        Entity type : GitLab branch
+#        Issuer      : https://gitlab.com  (or your self-hosted GitLab URL)
+#        Subject     : project_path:<group>/<project>:ref_type:branch:ref:main
+#        Audience    : api://AzureADTokenExchange
+#
+#   2. In GitLab → Settings → CI/CD → Variables, add:
+#        AZURE_CLIENT_ID   — service principal / app client ID
+#        AZURE_TENANT_ID   — Azure AD tenant ID
+#        SUBSCRIPTION_ID   — Azure subscription ID
+#      (no secret or certificate needed). The same service principal deploys to all
+#      three stages below — grant it access (e.g. Contributor) on the dev, test, AND
+#      prod resource groups.
+#
+#   3. (Optional) To deploy Automation Assets (variables/credentials/connections),
+#      upload the contents of your local.settings.json as a GitLab CI/CD
+#      "Secure File" named exactly: settings.json
+#        Settings → CI/CD → Secure Files → Upload File
+#      The pipeline auto-downloads it into ./.secure_files/settings.json and
+#      passes it to deploy-assets.ps1. If no secure file is uploaded, the
+#      assets step is skipped gracefully (as before).
+#
+#   4. Stages run one after another (deploy_dev → deploy_test → deploy_prod).
+#      Dev and test deploy automatically when earlier stages pass. Prod is a
+#      manual job (`when: manual`) so a user must approve it in GitLab.
+
+stages:
+  - deploy_dev
+  - deploy_test
+  - deploy_prod
+
+.deploy_template: &deploy_template
+  # Ubuntu-based PowerShell image; the Azure CLI is installed in before_script.
+  # (mcr.microsoft.com/azure-cli has no apt/pwsh, so the reverse is not possible.)
+  image: mcr.microsoft.com/powershell:latest
+  id_tokens:
+    AZURE_OIDC_TOKEN:
+      aud: api://AzureADTokenExchange
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq curl ca-certificates
+    - curl -sL https://aka.ms/InstallAzureCLIDeb | bash
+    - az login --service-principal --username "$AZURE_CLIENT_ID" --tenant "$AZURE_TENANT_ID" --federated-token "$AZURE_OIDC_TOKEN"
+    - az account set --subscription "$SUBSCRIPTION_ID"
+    # Downloads any file uploaded under Settings → CI/CD → Secure Files into
+    # ./.secure_files/. No-op (does not fail the job) when none are configured.
+    - curl --silent --location --output download-secure-files "https://gitlab.com/gitlab-org/incubation-engineering/mobile-devops/download-secure-files/-/raw/main/installer"
+    - chmod 777 download-secure-files
+    - ./download-secure-files
+  rules:
+    - changes:
+{{PATH_FILTERS}}
+
+deploy_dev:
+  <<: *deploy_template
+  stage: deploy_dev
+  environment:
+    name: dev
+  variables:
+    AUTOMATION_ACCOUNT_NAME: "{{DEV_ACCOUNT_NAME}}"
+    RESOURCE_GROUP: "{{DEV_RESOURCE_GROUP}}"
+    SUBSCRIPTION_ID: "{{SUBSCRIPTION_ID}}"
+  script:
+{{DEPLOY_SCRIPT}}
+
+deploy_test:
+  <<: *deploy_template
+  stage: deploy_test
+  environment:
+    name: test
+  variables:
+    AUTOMATION_ACCOUNT_NAME: "{{TEST_ACCOUNT_NAME}}"
+    RESOURCE_GROUP: "{{TEST_RESOURCE_GROUP}}"
+    SUBSCRIPTION_ID: "{{SUBSCRIPTION_ID}}"
+  script:
+{{DEPLOY_SCRIPT}}
+
+deploy_prod:
+  <<: *deploy_template
+  stage: deploy_prod
+  when: manual
+  allow_failure: false
+  environment:
+    name: prod
+  variables:
+    AUTOMATION_ACCOUNT_NAME: "{{PROD_ACCOUNT_NAME}}"
+    RESOURCE_GROUP: "{{PROD_RESOURCE_GROUP}}"
+    SUBSCRIPTION_ID: "{{SUBSCRIPTION_ID}}"
+  script:
+{{DEPLOY_SCRIPT}}

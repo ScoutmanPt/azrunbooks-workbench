@@ -1,17 +1,34 @@
 import type { AzureAutomationAccount, AzureService } from './azureService';
 import type { CredentialItem, CredentialFormData, TabState } from './assetsShared';
-import { esc, csvEsc, errMsg, renderTabToolbar } from './assetsShared';
+import { esc, csvEsc, errMsg, isAzureResourceNotFoundError, renderCreateTargetField, renderTabToolbar } from './assetsShared';
+import type { LocalSettings } from './workspaceManager';
 
 // ── Data loading ──────────────────────────────────────────────────────────────
 
 export async function loadCredentials(
   azure: AzureService,
-  account: AzureAutomationAccount
+  account: AzureAutomationAccount,
+  localSettings?: LocalSettings
 ): Promise<TabState<CredentialItem>> {
+  const localItems = Object.entries(localSettings?.Assets.Credentials ?? {}).map(([name, value]) => ({
+    name,
+    userName: value.Username,
+    source: 'local' as const,
+    inLocal: true,
+    inAzure: false,
+  }));
   try {
     const raw = await azure.listCredentials(account.subscriptionId, account.resourceGroupName, account.name);
-    return { items: raw.map(c => ({ name: c.name, userName: c.userName, description: c.description })), loading: false };
+    const localNames = new Set(localItems.map(item => item.name.toLowerCase()));
+    const merged = new Map<string, CredentialItem>();
+    for (const item of localItems) { merged.set(item.name.toLowerCase(), item); }
+    for (const c of raw) {
+      const inLocal = localNames.has(c.name.toLowerCase());
+      merged.set(c.name.toLowerCase(), { name: c.name, userName: c.userName, description: c.description, source: inLocal ? 'both' : 'azure', inLocal, inAzure: true });
+    }
+    return { items: [...merged.values()].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })), loading: false };
   } catch (e) {
+    if (localItems.length > 0 || isAzureResourceNotFoundError(e)) { return { items: localItems, loading: false }; }
     return { items: [], loading: false, error: errMsg(e) };
   }
 }
@@ -74,16 +91,24 @@ export function renderCredentialsPane(tabState: TabState<CredentialItem>): strin
       <span><input type="checkbox" id="sel-all-credentials" title="Select all" /></span>
       <span class="cell">Name</span>
       <span class="cell">Username</span>
+      <span class="cell">Source</span>
       <span class="cell">Description</span>
     </div>`;
 
   const rows = tabState.items.map(c => {
-    const search = [c.name, c.userName ?? '', c.description ?? ''].join(' ').toLowerCase();
+    const source = c.source ?? (c.inLocal && c.inAzure ? 'both' : c.inLocal ? 'local' : 'azure');
+    const sourceBadge = source === 'local'
+      ? '<span class="cell-tag mod-local">Local only</span>'
+      : source === 'both'
+        ? '<span class="cell-tag mod-both">Local + Azure</span>'
+        : '<span class="cell-tag mod-azure">Azure</span>';
+    const search = [c.name, c.userName ?? '', c.description ?? '', source].join(' ').toLowerCase();
     return `
       <div class="grid-row cols-creds" data-tab="credentials" data-name="${esc(c.name)}" data-search="${esc(search)}">
         <span class="cb-col"><input type="checkbox" class="row-cb" value="${esc(c.name)}" /></span>
         <span class="cell cell-name">${esc(c.name)}</span>
         <span class="cell cell-muted">${esc(c.userName ?? '')}</span>
+        <span class="cell">${sourceBadge}</span>
         <span class="cell cell-muted">${esc(c.description ?? '')}</span>
       </div>`;
   }).join('');
@@ -97,6 +122,7 @@ export function renderCredentialsFormBody(prefill: Record<string, unknown>, isEd
   const name     = isEdit ? esc(String(prefill['name']        ?? '')) : '';
   const userName = isEdit ? esc(String(prefill['userName']    ?? '')) : '';
   const desc     = isEdit ? esc(String(prefill['description'] ?? '')) : '';
+  const target   = String(prefill['target']                   ?? 'auto');
 
   return `
     <div class="form-field">
@@ -115,7 +141,8 @@ export function renderCredentialsFormBody(prefill: Record<string, unknown>, isEd
     <div class="form-field">
       <label class="form-label">Description</label>
       <input class="form-input" id="f-description" type="text" value="${desc}" placeholder="Optional description" />
-    </div>`;
+    </div>
+    ${isEdit ? '' : renderCreateTargetField(target)}`;
 }
 
 export function renderCredentialsSubmitButton(isEdit: boolean): string {
@@ -129,6 +156,7 @@ export const CREDENTIALS_FORM_SCRIPT = `
       userName:    document.getElementById('f-username')?.value  || '',
       password:    document.getElementById('f-password')?.value  || '',
       description: document.getElementById('f-description')?.value || '',
+      target:      document.getElementById('f-target')?.value      || 'auto',
     }});
   });`;
 

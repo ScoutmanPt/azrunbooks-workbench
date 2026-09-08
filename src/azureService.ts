@@ -128,10 +128,44 @@ export interface AutomationJobDetail {
  */
 export class AzureService {
   private readonly _clients = new Map<string, AutomationClient>();
+  private readonly _subscriptionTenants = new Map<string, string>();
+  private _graphTenantId: string | undefined;
 
   constructor(private readonly auth: AuthManager) {
     // Invalidate cached clients when auth state changes (sign in/out or cloud switch)
-    auth.onDidSignInChange(() => this._clients.clear());
+    auth.onDidSignInChange(() => { this._clients.clear(); this._subscriptionTenants.clear(); });
+  }
+
+  /**
+   * Pins Microsoft Graph calls to a specific tenant. The tenant owning an
+   * automation account's subscription may differ from the sign-in tenant, so
+   * callers opening Graph-backed views should set this first.
+   */
+  setGraphTenantId(tenantId: string | undefined): void {
+    this._graphTenantId = tenantId;
+  }
+
+  /**
+   * Resolves the tenant that owns a subscription via ARM (cached per
+   * subscription). Returns undefined when the lookup fails so callers can
+   * degrade to the sign-in tenant.
+   */
+  async getSubscriptionTenantId(subscriptionId: string): Promise<string | undefined> {
+    const cached = this._subscriptionTenants.get(subscriptionId);
+    if (cached) { return cached; }
+    try {
+      const endpoint = this.auth.getResourceManagerEndpoint().replace(/\/$/, '');
+      const token = await this.auth.getAccessToken();
+      const res = await fetch(`${endpoint}/subscriptions/${subscriptionId}?api-version=2022-12-01`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) { return undefined; }
+      const body = await res.json() as { tenantId?: string };
+      if (body.tenantId) { this._subscriptionTenants.set(subscriptionId, body.tenantId); }
+      return body.tenantId;
+    } catch {
+      return undefined;
+    }
   }
 
   private automationClient(subscriptionId: string): AutomationClient {
@@ -674,20 +708,30 @@ export class AzureService {
     subscriptionId: string,
     resourceGroupName: string,
     accountName: string
-  ): Promise<Array<{ name: string; version: string; provisioningState: string }>> {
+  ): Promise<Array<{ name: string; version: string; provisioningState: string; isGlobal: boolean }>> {
     const client = this.automationClient(subscriptionId);
     const results = [];
     let modPage = await client.module.listByAutomationAccount(resourceGroupName, accountName);
     for (const mod of modPage) {
-      results.push({ name: mod.name ?? '', version: mod.version ?? 'unknown', provisioningState: mod.provisioningState ?? 'Unknown' });
+      results.push({ name: mod.name ?? '', version: mod.version ?? 'unknown', provisioningState: mod.provisioningState ?? 'Unknown', isGlobal: mod.isGlobal ?? false });
     }
     while (modPage.nextLink) {
       modPage = await client.module.listByAutomationAccountNext(modPage.nextLink);
       for (const mod of modPage) {
-        results.push({ name: mod.name ?? '', version: mod.version ?? 'unknown', provisioningState: mod.provisioningState ?? 'Unknown' });
+        results.push({ name: mod.name ?? '', version: mod.version ?? 'unknown', provisioningState: mod.provisioningState ?? 'Unknown', isGlobal: mod.isGlobal ?? false });
       }
     }
     return results;
+  }
+
+  async deleteModule(
+    subscriptionId: string,
+    resourceGroupName: string,
+    accountName: string,
+    moduleName: string
+  ): Promise<void> {
+    const client = this.automationClient(subscriptionId);
+    await client.module.deleteMethod(resourceGroupName, accountName, moduleName);
   }
 
   async listSchedules(
@@ -1035,7 +1079,8 @@ export class AzureService {
     certName: string,
     base64Value: string,
     isExportable: boolean,
-    description?: string
+    description?: string,
+    password?: string
   ): Promise<void> {
     const client = this.automationClient(subscriptionId);
     await client.certificate.createOrUpdate(resourceGroupName, accountName, certName, {
@@ -1043,6 +1088,7 @@ export class AzureService {
       base64Value,
       isExportable,
       description,
+      ...(password ? { password } : {}),
     });
   }
 
@@ -1439,7 +1485,7 @@ export class AzureService {
 
   private async graphFetch<T>(path: string, advanced = false): Promise<T> {
     const base = this.auth.getGraphEndpoint();
-    const token = await this.auth.getGraphToken();
+    const token = await this.auth.getGraphToken(this._graphTenantId);
     const headers: Record<string, string> = {
       Authorization: `Bearer ${token}`,
       'Content-Type': 'application/json',
@@ -1467,7 +1513,7 @@ export class AzureService {
 
   private async graphPatch(path: string, body: unknown): Promise<void> {
     const base = this.auth.getGraphEndpoint();
-    const token = await this.auth.getGraphToken();
+    const token = await this.auth.getGraphToken(this._graphTenantId);
     const res = await fetch(`${base}/v1.0${path}`, {
       method: 'PATCH',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
@@ -1481,7 +1527,7 @@ export class AzureService {
 
   private async graphPost<T>(path: string, body: unknown): Promise<T> {
     const base = this.auth.getGraphEndpoint();
-    const token = await this.auth.getGraphToken();
+    const token = await this.auth.getGraphToken(this._graphTenantId);
     const res = await fetch(`${base}/v1.0${path}`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
@@ -1667,9 +1713,157 @@ export class AzureService {
       }));
   }
 
+  // ── Azure RBAC (role assignments) ───────────────────────────────────────────
+
+  /** Lists built-in Azure role definitions available in a subscription. */
+  async listRoleDefinitions(subscriptionId: string): Promise<Array<{ id: string; roleName: string; description: string }>> {
+    const endpoint = this.auth.getResourceManagerEndpoint().replace(/\/$/, '');
+    const token = await this.auth.getAccessToken();
+    const filter = encodeURIComponent(`type eq 'BuiltInRole'`);
+    const res = await fetch(
+      `${endpoint}/subscriptions/${subscriptionId}/providers/Microsoft.Authorization/roleDefinitions?$filter=${filter}&api-version=2022-04-01`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    if (!res.ok) { throw new Error(`Role definitions list failed: ${res.status} ${res.statusText}`); }
+    const body = await res.json() as {
+      value?: Array<{ id?: string; properties?: { roleName?: string; description?: string } }>;
+    };
+    return (body.value ?? [])
+      .filter(r => r.id && r.properties?.roleName)
+      .map(r => ({
+        id: r.id ?? '',
+        roleName: r.properties?.roleName ?? '',
+        description: r.properties?.description ?? '',
+      }))
+      .sort((a, b) => a.roleName.localeCompare(b.roleName));
+  }
+
+  /**
+   * Assigns an Azure role to a principal at the given scope
+   * (e.g. /subscriptions/{id} or /subscriptions/{id}/resourceGroups/{rg}).
+   * An already-existing identical assignment is treated as success.
+   */
+  async createRoleAssignment(scope: string, roleDefinitionId: string, principalId: string): Promise<void> {
+    const endpoint = this.auth.getResourceManagerEndpoint().replace(/\/$/, '');
+    const token = await this.auth.getAccessToken();
+    const assignmentId = crypto.randomUUID();
+    const res = await fetch(
+      `${endpoint}${scope}/providers/Microsoft.Authorization/roleAssignments/${assignmentId}?api-version=2022-04-01`,
+      {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ properties: { roleDefinitionId, principalId, principalType: 'ServicePrincipal' } }),
+      }
+    );
+    if (res.status === 409) { return; } // RoleAssignmentExists — nothing to do
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`Role assignment failed: ${res.status} ${res.statusText}${text ? ` – ${text.substring(0, 300)}` : ''}`);
+    }
+  }
+
+  /**
+   * Lists the role assignments a principal holds within a subscription
+   * (any scope: subscription, resource groups, resources), with role names resolved.
+   */
+  async listRoleAssignmentsForPrincipal(subscriptionId: string, principalId: string): Promise<Array<{
+    id: string; roleDefinitionId: string; roleName: string; scope: string;
+  }>> {
+    const endpoint = this.auth.getResourceManagerEndpoint().replace(/\/$/, '');
+    const token = await this.auth.getAccessToken();
+    const filter = encodeURIComponent(`principalId eq '${principalId}'`);
+    const res = await fetch(
+      `${endpoint}/subscriptions/${subscriptionId}/providers/Microsoft.Authorization/roleAssignments?$filter=${filter}&api-version=2022-04-01`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    if (!res.ok) { throw new Error(`Role assignments list failed: ${res.status} ${res.statusText}`); }
+    const body = await res.json() as {
+      value?: Array<{ id?: string; properties?: { roleDefinitionId?: string; scope?: string } }>;
+    };
+    const assignments = (body.value ?? []).filter(a => a.id && a.properties?.roleDefinitionId);
+    if (assignments.length === 0) { return []; }
+
+    // Resolve role names — role definition ids end in a GUID stable across scopes.
+    const definitions = await this.listRoleDefinitions(subscriptionId).catch(() => []);
+    const nameByGuid = new Map(definitions.map(d => [d.id.split('/').pop()?.toLowerCase() ?? '', d.roleName]));
+    return assignments.map(a => {
+      const roleDefinitionId = a.properties?.roleDefinitionId ?? '';
+      const guid = roleDefinitionId.split('/').pop()?.toLowerCase() ?? '';
+      return {
+        id: a.id ?? '',
+        roleDefinitionId,
+        roleName: nameByGuid.get(guid) ?? guid,
+        scope: a.properties?.scope ?? '',
+      };
+    });
+  }
+
+  /** Deletes a role assignment by its full ARM id. */
+  async deleteRoleAssignment(assignmentId: string): Promise<void> {
+    const endpoint = this.auth.getResourceManagerEndpoint().replace(/\/$/, '');
+    const token = await this.auth.getAccessToken();
+    const res = await fetch(`${endpoint}${assignmentId}?api-version=2022-04-01`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok && res.status !== 204) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`Role assignment delete failed: ${res.status} ${res.statusText}${text ? ` – ${text.substring(0, 300)}` : ''}`);
+    }
+  }
+
+  /** Returns the service principal object id for an appId, creating the SP if missing. */
+  async graphEnsureServicePrincipal(appId: string): Promise<string | undefined> {
+    const existing = await this.graphGetServicePrincipalByAppId(appId);
+    if (existing?.id) { return existing.id; }
+    const created = await this.graphPost<{ id?: string }>('/servicePrincipals', { appId }).catch(() => undefined);
+    return created?.id;
+  }
+
+  /**
+   * Creates a plain app registration plus its service principal (so it appears
+   * as an enterprise application and can receive permission grants).
+   */
+  async graphCreateApplication(displayName: string): Promise<{ id: string; appId: string; displayName: string }> {
+    const app = await this.graphPost<{ id?: string; appId?: string; displayName?: string }>(
+      '/applications', { displayName, signInAudience: 'AzureADMyOrg' }
+    );
+    if (!app.id || !app.appId) {
+      throw new Error('Application was created but Graph returned no id.');
+    }
+    await this.graphPost('/servicePrincipals', { appId: app.appId }).catch(() => undefined);
+    return { id: app.id, appId: app.appId, displayName: app.displayName ?? displayName };
+  }
+
+  async graphListFederatedCredentials(appObjectId: string): Promise<Array<{
+    id: string; name: string; issuer: string; subject: string; audiences: string[];
+  }>> {
+    const data = await this.graphFetch<{ value?: Array<{ id?: string; name?: string; issuer?: string; subject?: string; audiences?: string[] }> }>(
+      `/applications/${appObjectId}/federatedIdentityCredentials`
+    );
+    return (data.value ?? []).map(c => ({
+      id: c.id ?? '',
+      name: c.name ?? '',
+      issuer: c.issuer ?? '',
+      subject: c.subject ?? '',
+      audiences: c.audiences ?? [],
+    }));
+  }
+
+  async graphAddFederatedCredential(
+    appObjectId: string,
+    cred: { name: string; issuer: string; subject: string; audiences: string[] }
+  ): Promise<void> {
+    await this.graphPost(`/applications/${appObjectId}/federatedIdentityCredentials`, cred);
+  }
+
+  async graphDeleteFederatedCredential(appObjectId: string, credentialId: string): Promise<void> {
+    await this.graphDelete(`/applications/${appObjectId}/federatedIdentityCredentials/${credentialId}`);
+  }
+
   async graphDelete(path: string): Promise<void> {
     const endpoint = this.auth.getGraphEndpoint().replace(/\/$/, '');
-    const token = await this.auth.getGraphToken();
+    const token = await this.auth.getGraphToken(this._graphTenantId);
     const res = await fetch(`${endpoint}/v1.0${path}`, {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${token}` },
@@ -1899,7 +2093,7 @@ function inferVariableType(value: string | undefined, isEncrypted: boolean): str
   return 'String';
 }
 
-function buildDirectoryObjectSearchFilter(query: string): string {
+export function buildDirectoryObjectSearchFilter(query: string): string {
   const escaped = query.replace(/'/g, "''");
   const clauses = [`startswith(displayName,'${escaped}')`];
   if (isGuidLike(query)) {
